@@ -67,8 +67,14 @@ class DCFValuator:
         earn_growth = info.get("earningsGrowth") or 0
         analyst_growth = info.get("earningsQuarterlyGrowth") or 0
 
-        # Stage 1 (yr 1-5): blend of recent growth, capped reasonably
-        stage1 = max(-0.20, min(0.40, (rev_growth + earn_growth) / 2)) if rev_growth or earn_growth else 0.05
+        # Stage 1 (yr 1-5): revenue growth anchors the estimate; earnings growth is a secondary
+        # modifier (capped at ±5pp) to avoid one-time spikes (e.g. base-effect EPS jumps)
+        # distorting the intrinsic value. Hard cap at 20% — a mature company cannot sustain 40%+.
+        if rev_growth or earn_growth:
+            earn_adj = max(-0.05, min(0.05, (earn_growth - rev_growth) * 0.1)) if earn_growth else 0
+            stage1 = max(-0.20, min(0.20, rev_growth + earn_adj)) if rev_growth else max(-0.20, min(0.10, earn_growth * 0.25))
+        else:
+            stage1 = 0.05
         # Stage 2 (yr 6-10): fade to half of stage1
         stage2 = stage1 * 0.5
         # Ensure stage2 not below terminal

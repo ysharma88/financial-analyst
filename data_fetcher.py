@@ -230,6 +230,13 @@ class StockDataFetcher:
             if beta is None:
                 beta = 1.0
 
+            # Cap beta used in WACC at 1.75 via 50/50 blend when beta is extreme.
+            # Raw trailing betas on volatile growth stocks (e.g. 2.4) overstate the
+            # required return and produce WACC values that make every semiconductor
+            # look like a value destroyer — a well-known practitioner adjustment.
+            if beta > 1.75:
+                beta = (beta + 1.75) / 2
+
             market_cap = i.get("marketCap", 0) or 0
             total_debt = i.get("totalDebt", 0) or 0
             if market_cap == 0:

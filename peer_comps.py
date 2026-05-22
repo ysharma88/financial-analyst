@@ -48,6 +48,18 @@ class PeerCompsResult:
     error: str = ""
 
 
+# Manual peer overrides for tickers whose yfinance sector classification produces
+# irrelevant comps (e.g. Chinese ADRs classified as US Consumer Cyclical).
+# Values are lists of ticker symbols to use instead of the sector top-companies fetch.
+PEER_OVERRIDES: dict[str, list[str]] = {
+    "BABA":  ["JD", "PDD", "SE", "TCEHY", "BIDU", "NTES", "TME"],
+    "JD":    ["BABA", "PDD", "SE", "TCEHY", "BIDU", "NTES"],
+    "PDD":   ["BABA", "JD", "SE", "TCEHY", "BIDU"],
+    "BIDU":  ["BABA", "JD", "PDD", "TCEHY", "NTES"],
+    "NTES":  ["BABA", "BIDU", "TCEHY", "TME", "SE"],
+    "TME":   ["NTES", "BIDU", "TCEHY", "SE", "BABA"],
+}
+
 MULTIPLES = [
     ("pe_trailing",    "P/E (TTM)"),
     ("pe_forward",     "Fwd P/E"),
@@ -78,8 +90,12 @@ class PeerComparator:
         subj = self._build_from_info(subject_ticker.upper(), subject_info)
         subj.is_subject = True
 
-        # Fetch sector peers
-        peers = self._fetch_peers(sector, subject_ticker, max_peers)
+        # Fetch sector peers — use manual override if available for this ticker
+        override_tickers = PEER_OVERRIDES.get(subject_ticker.upper())
+        if override_tickers:
+            peers = self._fetch_peers_by_tickers(override_tickers)
+        else:
+            peers = self._fetch_peers(sector, subject_ticker, max_peers)
         if not peers:
             result.error = "Could not fetch peer data (rate limit or unsupported sector)"
             result.peers = [subj]
@@ -124,6 +140,22 @@ class PeerComparator:
             revenue_growth=info.get("revenueGrowth"),
             debt_to_equity=info.get("debtToEquity"),
         )
+
+    def _fetch_peers_by_tickers(self, tickers: list[str]) -> List[PeerStock]:
+        peers = []
+        for sym in tickers:
+            try:
+                info = yf.Ticker(sym).info
+                if not info or not isinstance(info, dict):
+                    continue
+                p = self._build_from_info(sym, info)
+                if p.market_cap and p.market_cap > 0:
+                    peers.append(p)
+                time.sleep(0.3)
+            except Exception as e:
+                logger.debug("Override peer fetch failed for %s: %s", sym, e)
+                continue
+        return peers
 
     def _fetch_peers(self, sector: str, exclude_ticker: str, max_peers: int) -> List[PeerStock]:
         from stock_screener import SECTOR_KEYS

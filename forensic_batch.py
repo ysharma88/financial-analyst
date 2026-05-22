@@ -49,6 +49,7 @@ def run_analysis(ticker: str, macro_result, sector_result):
 
         fund_data = fetcher.get_fundamental_data()
         history = fetcher.get_history(period="1y")
+        history_3yr = fetcher.get_history(period="3y")
         company_info = {
             "name": fetcher.get_company_name(),
             "ticker": ticker,
@@ -71,7 +72,7 @@ def run_analysis(ticker: str, macro_result, sector_result):
         )
 
         entry_price = fund_data.get("price", 0) or 0
-        risk_profile = RiskManager().analyze(history, entry_price=entry_price)
+        risk_profile = RiskManager().analyze(history, entry_price=entry_price, df_3yr=history_3yr)
 
         # Quality scores (Piotroski, Altman, Beneish)
         try:
@@ -111,6 +112,18 @@ def run_analysis(ticker: str, macro_result, sector_result):
         except Exception:
             peers = None
 
+        # Institutional risk: GEX + smart money + credit proxy
+        try:
+            from institutional_risk import analyze as inst_risk_analyze
+            inst_risk = inst_risk_analyze(
+                ticker=ticker,
+                price=fund_data.get("price", 0) or 0,
+                info=fetcher.info,
+                income_stmt=fetcher.get_income_statement(),
+            )
+        except Exception:
+            inst_risk = None
+
         from recommendation_engine import HolisticRecommendation
         recommendation = HolisticRecommendation(fund_result, tech_result)
 
@@ -132,6 +145,8 @@ def run_analysis(ticker: str, macro_result, sector_result):
             sector_result=stock_sector_result,
             news_result=news_result,
             risk_profile=risk_profile,
+            options_result=options,
+            inst_risk=inst_risk,
         )
 
         return {
@@ -151,6 +166,7 @@ def run_analysis(ticker: str, macro_result, sector_result):
             "dcf": dcf,
             "options": options,
             "peers": peers,
+            "inst_risk": inst_risk,
         }
     except Exception as e:
         print(f"  [ERROR] {ticker}: {e}")
@@ -240,7 +256,7 @@ def print_report(results):
         mc = fd.get('market_cap')
         mc_str = f"${mc/1e12:.2f}T" if mc and mc >= 1e12 else (f"${mc/1e9:.1f}B" if mc else "N/A")
 
-        print(f"  Market Cap   : {mc_str:<14}  P/E (trail/fwd): {fmt_num(pe,1)} / {fmt_num(pe_fwd,1)}")
+        print(f"  Market Cap   : {mc_str:<14}  P/E (trail/fwd*): {fmt_num(pe,1)} / {fmt_num(pe_fwd,1)}  *yfinance fwd may use FY+2 EPS for high-growth stocks")
         print(f"  PEG Ratio    : {fmt_num(peg,2):<14}  P/B: {fmt_num(pb,2)}   P/S: {fmt_num(ps,2)}   EV/EBITDA: {fmt_num(ev_eb,1)}")
         print(f"  Gross Margin : {fmt_pct(gm):<14}  Oper Margin: {fmt_pct(om)}   Net Margin: {fmt_pct(nm)}")
         print(f"  ROE          : {fmt_pct(roe):<14}  ROA: {fmt_pct(roa)}   ROIC: {fmt_pct(roic)}   WACC: {fmt_pct(wacc)}")
@@ -269,7 +285,11 @@ def print_report(results):
             sharpe = rp.sharpe_approx
             vol = rp.volatility_metrics.get("annualized_volatility")
             print(f"\n  RISK PROFILE:")
-            print(f"  Max Drawdown: {fmt_pct(md)}  |  Sharpe: {fmt_num(sharpe,2)}  |  Ann. Vol: {fmt_pct(vol)}")
+            sharpe_3yr = getattr(rp, 'sharpe_3yr', None)
+            sharpe_str = fmt_num(sharpe, 2)
+            if sharpe_3yr is not None:
+                sharpe_str += f"  |  3yr Sharpe: {fmt_num(sharpe_3yr, 2)}"
+            print(f"  Max Drawdown: {fmt_pct(md)}  |  1yr Sharpe: {sharpe_str}  |  Ann. Vol: {fmt_pct(vol)}")
             if rp.stop_losses:
                 stops = sorted(rp.stop_losses, key=lambda s: s.stop_price)
                 sl = stops[0]

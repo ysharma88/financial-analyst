@@ -10,13 +10,7 @@ from technical_analysis import TechnicalAnalyzer
 from risk_management import RiskManager
 
 CANDIDATES = {
-    "META": "META",
-    "MSFT": "MSFT",
-    "NFLX": "NFLX",
-    "TEAM": "TEAM",
-    "TSLA": "TSLA",
-    "BABA": "BABA",
-    "IBKR": "IBKR",
+    "AMD": "AMD",
 }
 
 def fmt(v, prefix="$", decimals=2):

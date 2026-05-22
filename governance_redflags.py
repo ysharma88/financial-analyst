@@ -31,6 +31,7 @@ class RedFlag:
     detail: str
     metric_value: Optional[float] = None
     threshold: Optional[float] = None
+    is_iss_derived: bool = False  # True = flag comes from ISS score data, not an observed event
 
 
 @dataclass
@@ -85,6 +86,7 @@ class GovernanceAnalyzer:
         self._check_insider_activity(result, info, insider_purchases)
         self._check_legal_fraud(result, info)
         self._check_short_interest(result, info)
+        self._check_vie_adr_risk(result, info)
         self._compute_overall(result)
 
         return result
@@ -123,6 +125,7 @@ class GovernanceAnalyzer:
                 detail=detail,
                 metric_value=val,
                 threshold=6,
+                is_iss_derived=True,
             ))
 
     def _check_remuneration(self, result: GovernanceResult, info: dict, officers: list):
@@ -302,6 +305,7 @@ class GovernanceAnalyzer:
                        "irregularities or pending regulatory issues. Investigate SEC filings.",
                 metric_value=audit,
                 threshold=7,
+                is_iss_derived=True,
             ))
 
     def _check_short_interest(self, result: GovernanceResult, info: dict):
@@ -327,6 +331,60 @@ class GovernanceAnalyzer:
                     metric_value=short_pct * 100,
                     threshold=10,
                 ))
+
+    # Known Chinese ADR tickers listed on US exchanges via VIE structures.
+    # These shareholders do not own the operating entity — they own a Cayman
+    # Islands shell with contractual claims only, which the CCP can unwind.
+    _CHINESE_ADR_TICKERS = {
+        "BABA", "JD", "PDD", "BIDU", "NTES", "TME", "VIPS", "IQ", "BILI",
+        "TCOM", "EDU", "TAL", "XPeng", "LI", "NIO", "ZH", "DIDI", "LULU",
+    }
+
+    def _check_vie_adr_risk(self, result: GovernanceResult, info: dict):
+        """Flag VIE structure and delisting risk for Chinese ADRs.
+
+        US-listed Chinese companies use Variable Interest Entity (VIE) structures.
+        Shareholders own a Cayman Islands holding company, not the operating entity.
+        This creates two unmodelled risks: (1) the CCP can unwind the VIE contractual
+        arrangement, rendering the ADR worthless; (2) the SEC/PCAOB audit access
+        dispute can force delisting from US exchanges.
+        """
+        ticker = (info.get("symbol") or "").upper()
+        country = (info.get("country") or "").lower()
+        exchange = (info.get("exchange") or "").upper()
+
+        is_chinese_adr = (
+            ticker in self._CHINESE_ADR_TICKERS
+            or country in ("china", "hong kong")
+            or exchange in ("HKG", "HKSE", "SHH", "SHZ")
+        )
+
+        if not is_chinese_adr:
+            return
+
+        result.red_flags.append(RedFlag(
+            category="Structural/Regulatory",
+            title="VIE Structure — Ownership Risk",
+            severity="HIGH",
+            detail=(
+                "This is a US-listed ADR backed by a Variable Interest Entity (VIE) structure. "
+                "US shareholders own a Cayman Islands shell, NOT the Chinese operating entity. "
+                "The CCP retains authority to unwind VIE contractual arrangements, which could "
+                "render the ADR worthless independent of business performance."
+            ),
+        ))
+
+        result.red_flags.append(RedFlag(
+            category="Structural/Regulatory",
+            title="US Delisting Risk (HFCAA)",
+            severity="MEDIUM",
+            detail=(
+                "Subject to the Holding Foreign Companies Accountable Act (HFCAA). "
+                "If PCAOB is denied audit access for 2 consecutive years, the SEC must "
+                "delist the stock from US exchanges. Audit access remains a recurring "
+                "diplomatic flashpoint between the US and China."
+            ),
+        ))
 
     def _compute_overall(self, result: GovernanceResult):
         severity_weights = {"CRITICAL": 30, "HIGH": 18, "MEDIUM": 8, "LOW": 3, "OK": 0}

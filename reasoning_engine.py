@@ -85,6 +85,8 @@ class ReasoningEngine:
         news_result=None,           # NewsSentimentResult
         risk_profile=None,          # RiskProfile
         sr_levels=None,             # list[SupportResistanceLevel]
+        options_result=None,        # OptionsResult — IV rank, P/C ratio, max pain
+        inst_risk=None,             # InstitutionalRiskResult — GEX, credit proxy
     ) -> InvestmentVerdict:
         verdict = InvestmentVerdict()
         steps: List[ReasoningStep] = []
@@ -108,7 +110,7 @@ class ReasoningEngine:
         steps.append(fund_step)
 
         # --- 5. TECHNICAL ---
-        tech_step = self._reason_technical(tech_result)
+        tech_step = self._reason_technical(tech_result, inst_risk)
         steps.append(tech_step)
 
         # --- 6. SENTIMENT ---
@@ -116,7 +118,7 @@ class ReasoningEngine:
         steps.append(sent_step)
 
         # --- 7. RISK ---
-        risk_step = self._reason_risk(risk_profile, fund_data, governance)
+        risk_step = self._reason_risk(risk_profile, fund_data, governance, options_result, inst_risk)
         steps.append(risk_step)
 
         verdict.reasoning_chain = steps
@@ -215,6 +217,17 @@ class ReasoningEngine:
 
         critical_flags = [f for f in gov.red_flags if f.severity == "CRITICAL"]
         high_flags = [f for f in gov.red_flags if f.severity == "HIGH"]
+
+        # ISS governance scores are systemically elevated for large-cap companies.
+        # Cap the penalty at -0.30 when ALL CRITICAL flags are ISS-derived.
+        # HIGH non-ISS flags (e.g. minor earnings misses, VIE risk) are allowed to
+        # persist without triggering the full veto, since they represent real but
+        # non-disqualifying observations — only CRITICAL non-ISS flags are disqualifying.
+        has_critical_non_iss = any(
+            not getattr(f, 'is_iss_derived', False) for f in critical_flags
+        )
+        if critical_flags and not has_critical_non_iss:
+            score = max(score, -0.30)
 
         if critical_flags:
             signal = "BEARISH"
@@ -386,12 +399,22 @@ class ReasoningEngine:
             signal = "BEARISH"
             headline = "Weak fundamentals"
 
+        # Quality premium: when ROIC/WACC spread is exceptional (>10pp), apply a 1.2x
+        # multiplier to reward durable compounders vs borderline positive spreads.
+        # This ensures MSFT (+16.7pp) scores materially higher than BABA (+3pp).
+        roic = fund_data.get("roic")
+        wacc = fund_data.get("wacc")
+        if roic and wacc:
+            spread = roic - wacc
+            if spread > 0.10:
+                score = min(1.0, score * 1.2)
+
         detail = f"The company is {', '.join(parts)}." if parts else fund_result.summary
         detail += f" Fundamental score: {score:+.2f}."
 
         return ReasoningStep("Fundamental", signal, 0.25, headline, detail, round(score, 2))
 
-    def _reason_technical(self, tech_result) -> ReasoningStep:
+    def _reason_technical(self, tech_result, inst_risk=None) -> ReasoningStep:
         score = tech_result.overall_score
         cats = tech_result.category_scores
 
@@ -427,6 +450,18 @@ class ReasoningEngine:
         else:
             signal = "BEARISH"
             headline = "Bearish technical structure"
+
+        # GEX regime: dealer gamma exposure modifies timing signal
+        if inst_risk and hasattr(inst_risk, 'gex') and inst_risk.gex and not inst_risk.gex.error:
+            gex = inst_risk.gex
+            if gex.above_flip is True:
+                score += 0.05
+                flip_str = f"${gex.gamma_flip:.0f}" if gex.gamma_flip else "N/A"
+                parts.append(f"dealers in positive GEX regime (stable, flip at {flip_str})")
+            elif gex.above_flip is False:
+                score -= 0.08
+                flip_str = f"${gex.gamma_flip:.0f}" if gex.gamma_flip else "N/A"
+                parts.append(f"dealers in negative GEX regime (volatile, flip at {flip_str}) — moves amplified")
 
         detail = "; ".join(parts).capitalize() + "." if parts else tech_result.summary
         detail += f" Technical score: {score:+.2f}."
@@ -480,7 +515,7 @@ class ReasoningEngine:
         detail = "; ".join(parts).capitalize() + "." if parts else "No sentiment data available."
         return ReasoningStep("Sentiment", signal, 0.10, headline, detail, round(max(-1, min(1, score)), 2))
 
-    def _reason_risk(self, risk_profile, fund_data, governance) -> ReasoningStep:
+    def _reason_risk(self, risk_profile, fund_data, governance, options_result=None, inst_risk=None) -> ReasoningStep:
         score = 0.0
         parts = []
 
@@ -497,20 +532,29 @@ class ReasoningEngine:
                     score -= 0.3
                     parts.append(f"max drawdown of {md:.0%} signals high volatility")
 
-            # Sharpe
-            sharpe = risk_profile.sharpe_approx
+            # Sharpe — use 3-year as primary quality signal; 1-year as a modifier only.
+            # A 1-year window punishes high-quality compounders correcting from ATH.
+            sharpe_3yr = getattr(risk_profile, 'sharpe_3yr', None)
+            sharpe_1yr = risk_profile.sharpe_approx
+            sharpe = sharpe_3yr if sharpe_3yr is not None else sharpe_1yr
+            sharpe_label = "3yr Sharpe" if sharpe_3yr is not None else "Sharpe"
             if sharpe is not None:
                 if sharpe > 1.0:
                     score += 0.3
-                    parts.append(f"Sharpe of {sharpe:.2f} indicates excellent risk-adjusted returns")
+                    parts.append(f"{sharpe_label} of {sharpe:.2f} indicates excellent risk-adjusted returns")
                 elif sharpe > 0.5:
                     score += 0.1
-                    parts.append(f"Sharpe of {sharpe:.2f} is acceptable")
+                    parts.append(f"{sharpe_label} of {sharpe:.2f} is acceptable")
                 elif sharpe > 0:
-                    parts.append(f"Sharpe of {sharpe:.2f} is below average")
+                    parts.append(f"{sharpe_label} of {sharpe:.2f} is below average")
                 else:
                     score -= 0.3
-                    parts.append(f"negative Sharpe of {sharpe:.2f} — returns don't compensate for risk")
+                    parts.append(f"negative {sharpe_label} of {sharpe:.2f} — returns don't compensate for risk")
+            # Apply 1-year Sharpe as a half-weight secondary modifier (captures recent correction)
+            if sharpe_3yr is not None and sharpe_1yr is not None and sharpe_1yr != sharpe_3yr:
+                if sharpe_1yr < 0 and sharpe_3yr > 0:
+                    score -= 0.10
+                    parts.append(f"1yr Sharpe negative ({sharpe_1yr:.2f}) — recent correction drag")
 
             # Volatility
             vol = risk_profile.volatility_metrics.get("annualized_volatility")
@@ -531,6 +575,62 @@ class ReasoningEngine:
             elif beta < 0.7:
                 score += 0.1
                 parts.append(f"low beta of {beta:.2f} provides some defensiveness")
+
+        # Options market signals — IV rank, P/C ratio, max pain proximity
+        if options_result and not getattr(options_result, 'error', None):
+            iv_rank = getattr(options_result, 'iv_rank', None)
+            pc_oi = getattr(options_result, 'put_call_oi_ratio', None)
+            pc_vol = getattr(options_result, 'put_call_vol_ratio', None)
+            max_pain = getattr(options_result, 'max_pain_price', None)
+            avg_iv = getattr(options_result, 'avg_iv', None)
+            rv = getattr(options_result, 'realized_vol_30d', None)
+
+            if iv_rank is not None:
+                if iv_rank > 80:
+                    score -= 0.10
+                    parts.append(f"IV rank {iv_rank:.0f}/100 — options pricing extreme uncertainty; poor time to buy")
+                elif iv_rank < 25:
+                    score += 0.08
+                    parts.append(f"IV rank {iv_rank:.0f}/100 — options cheap; low fear premium favours entry")
+                else:
+                    parts.append(f"IV rank {iv_rank:.0f}/100 — options at normal levels")
+
+            if pc_oi is not None:
+                if pc_oi > 1.5:
+                    score -= 0.08
+                    parts.append(f"P/C OI ratio {pc_oi:.2f} — heavy put positioning signals institutional hedging")
+                elif pc_oi < 0.5:
+                    score += 0.05
+                    parts.append(f"P/C OI ratio {pc_oi:.2f} — call-heavy; market leaning bullish")
+
+            # IV premium over realized vol — if options are rich, entry is expensive
+            if avg_iv and rv:
+                iv_premium = avg_iv - rv
+                if iv_premium > 0.10:
+                    score -= 0.05
+                    parts.append(f"IV rich by {iv_premium:.0%} over realized vol — options overpriced for buyers")
+
+        # Credit proxy — synthetic CDS and coverage
+        if inst_risk and hasattr(inst_risk, 'credit') and inst_risk.credit and not inst_risk.credit.error:
+            cr = inst_risk.credit
+            cds = getattr(cr, 'cds_proxy_bps', None)
+            coverage = getattr(cr, 'interest_coverage', None)
+            rating = getattr(cr, 'credit_rating_proxy', '')
+
+            if cds is not None:
+                if cds > 400:
+                    score -= 0.15
+                    parts.append(f"synthetic CDS ~{cds:.0f}bps ({rating}) — distressed credit profile")
+                elif cds > 150:
+                    score -= 0.05
+                    parts.append(f"synthetic CDS ~{cds:.0f}bps ({rating}) — elevated credit risk")
+                else:
+                    score += 0.05
+                    parts.append(f"synthetic CDS ~{cds:.0f}bps ({rating}) — healthy credit profile")
+
+            if coverage is not None and coverage < 2.0:
+                score -= 0.10
+                parts.append(f"interest coverage {coverage:.1f}x — thin debt service margin")
 
         if score > 0.15:
             signal = "BULLISH"

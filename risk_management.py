@@ -50,7 +50,8 @@ class RiskProfile:
     trailing_stops: dict = field(default_factory=dict)
     volatility_metrics: dict = field(default_factory=dict)
     max_drawdown: Optional[float] = None
-    sharpe_approx: Optional[float] = None
+    sharpe_approx: Optional[float] = None   # 1-year window
+    sharpe_3yr: Optional[float] = None      # 3-year window (primary quality signal)
     sortino: Optional[float] = None
     calmar: Optional[float] = None
     var_95: Optional[float] = None
@@ -71,6 +72,7 @@ class RiskManager:
         account_size: float = 100_000,
         risk_pct: float = 1.0,
         target_prices: Optional[List[float]] = None,
+        df_3yr: Optional[pd.DataFrame] = None,
     ) -> RiskProfile:
         profile = RiskProfile(entry_price=entry_price)
 
@@ -86,12 +88,28 @@ class RiskManager:
             "avg_daily_range": float((df["High"] - df["Low"]).tail(20).mean()) if len(df) >= 20 else 0,
         }
 
-        profile.stop_losses = self._compute_stop_losses(df, entry_price, atr_14)
-        profile.trailing_stops = self._compute_trailing_stops(entry_price, atr_14, df)
+        # When the 1-year price range exceeds 40% of current price the stock has
+        # undergone a major dislocation. ATR computed over that window reflects a
+        # volatility regime that no longer exists, producing stops 50%+ below current
+        # price. Switch to a 90-day ATR which anchors to the current regime instead.
+        price_range_pct = 0.0
+        if len(df) >= 60 and entry_price > 0:
+            yr_high = float(df["High"].tail(252).max()) if len(df) >= 252 else float(df["High"].max())
+            yr_low = float(df["Low"].tail(252).min()) if len(df) >= 252 else float(df["Low"].min())
+            price_range_pct = (yr_high - yr_low) / entry_price
+        if price_range_pct > 0.40 and len(df) >= 90:
+            atr_stop = self._compute_atr(df.tail(90), period=14)
+            atr_stop_label = "90d"
+        else:
+            atr_stop = atr_14
+            atr_stop_label = "1y"
+
+        profile.stop_losses = self._compute_stop_losses(df, entry_price, atr_stop, atr_stop_label)
+        profile.trailing_stops = self._compute_trailing_stops(entry_price, atr_stop, df)
 
         risk_amount = account_size * (risk_pct / 100)
         profile.position_sizes = self._compute_position_sizes(
-            entry_price, account_size, risk_amount, atr_14, daily_returns, profile.stop_losses,
+            entry_price, account_size, risk_amount, atr_stop, daily_returns, profile.stop_losses,
         )
 
         profile.risk_reward = self._compute_risk_reward(
@@ -100,6 +118,9 @@ class RiskManager:
 
         profile.max_drawdown = self._compute_max_drawdown(df)
         profile.sharpe_approx = self._compute_sharpe(daily_returns)
+        if df_3yr is not None and len(df_3yr) >= 60:
+            daily_returns_3yr = df_3yr["Close"].pct_change().dropna()
+            profile.sharpe_3yr = self._compute_sharpe(daily_returns_3yr)
         profile.sortino = self._compute_sortino(daily_returns)
         profile.calmar = self._compute_calmar(daily_returns, profile.max_drawdown)
         profile.var_95 = self._compute_var(daily_returns)
@@ -123,9 +144,10 @@ class RiskManager:
 
     # ----- Stop Losses -----
     def _compute_stop_losses(
-        self, df: pd.DataFrame, entry: float, atr: float,
+        self, df: pd.DataFrame, entry: float, atr: float, atr_window: str = "1y",
     ) -> List[StopLossLevel]:
         stops = []
+        atr_note = f" [{atr_window} window]" if atr_window != "1y" else ""
 
         # 1. ATR-based (2x ATR)
         if atr > 0:
@@ -135,7 +157,7 @@ class RiskManager:
                 stop_price=round(atr2_stop, 2),
                 distance_pct=round((entry - atr2_stop) / entry * 100, 2),
                 risk_per_share=round(entry - atr2_stop, 2),
-                description=f"2x ATR ({atr:.2f}) below entry — adapts to current volatility",
+                description=f"2x ATR ({atr:.2f}) below entry — adapts to current volatility{atr_note}",
             ))
 
             # 1b. ATR-based (3x ATR) — wider
@@ -145,7 +167,7 @@ class RiskManager:
                 stop_price=round(atr3_stop, 2),
                 distance_pct=round((entry - atr3_stop) / entry * 100, 2),
                 risk_per_share=round(entry - atr3_stop, 2),
-                description=f"3x ATR — wider stop for volatile stocks, reduces whipsaw risk",
+                description=f"3x ATR — wider stop for volatile stocks, reduces whipsaw risk{atr_note}",
             ))
 
         # 2. Percentage-based stops
@@ -386,7 +408,7 @@ class RiskManager:
             return 0.0
         cummax = df["Close"].cummax()
         drawdown = (df["Close"] - cummax) / cummax
-        return float(drawdown.min()) * 100
+        return float(drawdown.min())
 
     # ----- Sharpe -----
     def _compute_sharpe(self, daily_returns: pd.Series, risk_free_annual: float = 0.05) -> float:
@@ -417,7 +439,7 @@ class RiskManager:
         if not max_drawdown or max_drawdown >= 0 or len(daily_returns) < 30:
             return None
         annual_return = float(daily_returns.mean()) * 252
-        return round(annual_return / abs(max_drawdown / 100), 2)
+        return round(annual_return / abs(max_drawdown), 2)
 
     def _compute_var(self, daily_returns: pd.Series, confidence: float = 0.95) -> Optional[float]:
         if len(daily_returns) < 30:

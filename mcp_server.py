@@ -1023,7 +1023,7 @@ async def list_tools() -> list[types.Tool]:
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     try:
-        return await asyncio.get_event_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             None, _dispatch_sync, name, arguments
         )
     except Exception as exc:
@@ -1416,8 +1416,11 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
         news_result = NewsSentimentAnalyzer().analyze(
             ticker=ticker, company_name=f.get_company_name() or ticker
         )
-        risk_profile = RiskManager().analyze(df=hist, entry_price=price, account_size=account_size)
+        hist_3yr = f.get_history(period="3y")
+        risk_profile = RiskManager().analyze(df=hist, entry_price=price, account_size=account_size, df_3yr=hist_3yr)
         sr_levels = tech_result.support_resistance or []
+        options = OptionsAnalyzer().analyze(ticker=ticker, history=hist)
+        inst_risk = _inst_risk.analyze(ticker=ticker, price=price, info=f.info, income_stmt=f.get_income_statement())
 
         verdict = ReasoningEngine().synthesize(
             company_info=f.info,
@@ -1431,6 +1434,8 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
             news_result=news_result,
             risk_profile=risk_profile,
             sr_levels=sr_levels,
+            options_result=options,
+            inst_risk=inst_risk,
         )
         return _text(verdict)
 
