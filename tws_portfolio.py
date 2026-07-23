@@ -64,10 +64,19 @@ class PortfolioSummary:
 
 def fetch_portfolio_summary() -> PortfolioSummary:
     """Connect to TWS, pull account + position data, disconnect, return result."""
+    import asyncio
+
+    # Set a fresh event loop before importing ib_insync — its module-level code
+    # calls get_event_loop(), which raises RuntimeError in executor threads on
+    # Python 3.10+ if no loop has been set yet (thread name 'asyncio_0' etc.).
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     try:
         from ib_insync import IB, util
         util.logToConsole(logging.WARNING)
     except ImportError:
+        loop.close()
         return PortfolioSummary(error="ib_insync not installed. Run: pip install ib_insync")
 
     ib = IB()
@@ -183,6 +192,10 @@ def fetch_portfolio_summary() -> PortfolioSummary:
     finally:
         try:
             ib.disconnect()
+        except Exception:
+            pass
+        try:
+            loop.close()
         except Exception:
             pass
 

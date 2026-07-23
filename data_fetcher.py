@@ -93,9 +93,32 @@ class StockDataFetcher:
         if result is not None and len(result) > 0:
             self._history = result
             _cache.set(self.ticker, cache_key, result)
-        elif self._history is None:
+            return self._history
+
+        # ---- Fallback provider (Stooq) when yfinance returns nothing ----
+        # A single-source outage / rate-limit should not zero out every
+        # downstream score. Try an independent provider before giving up.
+        fallback = self._fallback_history(period, interval)
+        if fallback is not None and len(fallback) > 0:
+            logger.warning("yfinance empty for %s; using Stooq fallback (%d rows).",
+                           self.ticker, len(fallback))
+            self._history = fallback
+            _cache.set(self.ticker, cache_key, fallback)
+            return self._history
+
+        if self._history is None:
             self._history = pd.DataFrame()
         return self._history
+
+    def _fallback_history(self, period: str, interval: str) -> pd.DataFrame:
+        """Best-effort secondary price source. Never raises."""
+        try:
+            import providers
+
+            return providers.fallback_history(self.ticker, period, interval)
+        except Exception as exc:
+            logger.debug("Fallback history failed for %s: %s", self.ticker, exc)
+            return pd.DataFrame()
 
     def get_company_name(self) -> str:
         return self.info.get("longName", self.ticker)

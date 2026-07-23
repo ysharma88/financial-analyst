@@ -10,7 +10,23 @@ from technical_analysis import TechnicalAnalyzer
 from risk_management import RiskManager
 
 CANDIDATES = {
+    "BABA": "Alibaba",
+    "NVDA": "NVIDIA",
+    "TSLA": "Tesla",
+    "META": "Meta Platforms",
+    "NFLX": "Netflix",
+    "MSFT": "Microsoft",
+    "UBER": "Uber",
+    "GOOGL": "Alphabet",
+    "AMZN": "Amazon",
+    "IBKR": "Interactive Brokers",
+    "INTC": "Intel",
+    "TEAM": "Atlassian",
     "AMD": "AMD",
+    "TSM": "Taiwan Semi",
+    "AAPL": "Apple",
+    "NKE": "Nike",
+    "ONON": "On Holding",
 }
 
 def fmt(v, prefix="$", decimals=2):

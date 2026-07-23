@@ -287,15 +287,14 @@ def _run_analyze(ticker: str) -> str:
             fundamental_weight=0.5,
             technical_weight=0.5,
         )
-        reasoning = ReasoningEngine(
-            ticker=ticker,
-            fundamental_result=fund_result,
-            technical_result=tech_result,
-            risk_result=risk_result,
+        reasoning = ReasoningEngine().synthesize(
+            company_info=f.info,
+            fund_data=fund,
+            fund_result=fund_result,
+            tech_result=tech_result,
             recommendation=rec,
-            news_result=None,
-            governance_result=None,
-        ).synthesize()
+            risk_profile=risk_result,
+        )
 
         score = rec.overall_score
         verdict = rec.recommendation
@@ -388,7 +387,7 @@ def _run_earnings_calendar() -> str:
 
 def _run_earnings_alerts() -> list[str]:
     """Check for due earnings alerts (7/2/1-day thresholds) and return formatted messages."""
-    from earnings_alerts import check_due_alerts, format_alert, _chunk as _ea_chunk
+    from earnings_alerts import check_due_alerts, format_alert
     alerts = check_due_alerts()
     if not alerts:
         return []
@@ -462,7 +461,7 @@ class FinancialBot(discord.Client):
                 logger.warning("Earnings alerts: no target channel found")
                 return
             logger.info("Running earnings alert scan at %s", now.strftime("%H:%M"))
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             try:
                 messages = await loop.run_in_executor(None, _run_earnings_alerts)
             except Exception as e:
@@ -496,7 +495,7 @@ class FinancialBot(discord.Client):
         return None
 
     async def _send_portfolio(self, channel: discord.TextChannel):
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         try:
             chunks = await loop.run_in_executor(None, _run_portfolio)
         except Exception as e:
@@ -550,7 +549,7 @@ class FinancialBot(discord.Client):
             # !earnings          → upcoming calendar for portfolio (next 30 days)
             # !earnings TICKER   → on-demand alert for a specific ticker
             async with message.channel.typing():
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 if arg:
                     # On-demand alert for a specific ticker
                     def _single_alert(ticker):
@@ -586,7 +585,7 @@ class FinancialBot(discord.Client):
                 return
 
             async with message.channel.typing():
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 try:
                     handler = {
                         "analyze": _run_analyze,

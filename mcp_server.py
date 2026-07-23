@@ -63,6 +63,8 @@ from technical_enhanced import TechnicalEnhancedAnalyzer
 from credit_conditions import CreditConditionsAnalyzer
 from portfolio_risk import PortfolioRiskAnalyzer
 from sector_metrics import SectorMetricsAnalyzer
+import backtest as _backtest
+import recommendations_store as _reco_store
 
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger("mcp_financial_analyst")
@@ -1013,6 +1015,70 @@ async def list_tools() -> list[types.Tool]:
                 "required": ["ticker"]
             }
         ),
+
+        # ── BACKTEST & TRACK RECORD ───────────────────────────────────────
+        types.Tool(
+            name="backtest_signal",
+            description=(
+                "Run a POINT-IN-TIME walk-forward backtest of the technical signal for "
+                "a ticker and compare it to buy-and-hold. For each rebalance date the "
+                "real TechnicalAnalyzer is fed only prior price data (no look-ahead), a "
+                "position is taken, and the realised forward return is measured.\n\n"
+                "Returns strategy vs benchmark total return, CAGR, annualised Sharpe, max "
+                "drawdown, plus signal-quality metrics: hit-rate and Information Coefficient "
+                "(Spearman of score vs forward return). Use this to answer 'does the signal "
+                "actually predict returns?'. NOTE: only the technical pillar is backtested — "
+                "yfinance has no point-in-time fundamentals."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "ticker": {"type": "string", "description": "Stock ticker symbol."},
+                    "start": {"type": "string", "description": "First decision date, ISO YYYY-MM-DD."},
+                    "end": {"type": "string", "description": "Last decision date, ISO YYYY-MM-DD."},
+                    "rebalance_days": {"type": "integer", "description": "Trading days between decisions. Default 21 (~monthly).", "default": 21},
+                    "long_threshold": {"type": "number", "description": "Go long when score >= this. Default 0.2.", "default": 0.2},
+                    "allow_short": {"type": "boolean", "description": "Allow short positions on bearish scores. Default false.", "default": False},
+                    "scaled": {"type": "boolean", "description": "Scale position by score magnitude instead of binary. Default false.", "default": False},
+                    "record": {"type": "boolean", "description": "Persist each period's signal to the recommendations store. Default false.", "default": False}
+                },
+                "required": ["ticker"]
+            }
+        ),
+
+        types.Tool(
+            name="get_recommendation_performance",
+            description=(
+                "Resolve matured recommendation outcomes (realised forward returns at "
+                "1w/1m/3m/6m) and return an aggregated performance report: per-action "
+                "hit-rate and mean return, plus the Information Coefficient at each horizon. "
+                "This is the live track-record of recommendations recorded by the app / "
+                "backtester — the evidence loop for whether the model has predictive edge."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "resolve": {"type": "boolean", "description": "Fetch prices and resolve any newly-matured outcomes first. Default true.", "default": True}
+                },
+                "required": []
+            }
+        ),
+
+        types.Tool(
+            name="list_recommendations",
+            description=(
+                "List stored recommendations (ticker, as-of date, action, composite score, "
+                "price at recommendation). Optionally filter by source ('app' for live UI "
+                "verdicts, 'backtest' for backtester-generated signals)."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Optional source filter: 'app' or 'backtest'."}
+                },
+                "required": []
+            }
+        ),
     ]
 
 
@@ -1534,6 +1600,43 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
             "support_resistance": [dataclasses.asdict(l) for l in sr_levels],
         }
         return _text(report)
+
+    # ─────────────────────────────────────────────────────────────────────────
+
+    elif name == "backtest_signal":
+        from datetime import date, timedelta
+
+        ticker = args["ticker"]
+        start = args.get("start") or (date.today() - timedelta(days=365 * 5)).isoformat()
+        end = args.get("end") or date.today().isoformat()
+        cfg = _backtest.BacktestConfig(
+            ticker=ticker,
+            start=start,
+            end=end,
+            rebalance_days=int(args.get("rebalance_days", 21)),
+            long_threshold=float(args.get("long_threshold", 0.2)),
+            allow_short=bool(args.get("allow_short", False)),
+            scaled=bool(args.get("scaled", False)),
+        )
+        result = _backtest.run_backtest(cfg, record=bool(args.get("record", False)))
+        return _text(result)
+
+    # ─────────────────────────────────────────────────────────────────────────
+
+    elif name == "get_recommendation_performance":
+        if bool(args.get("resolve", True)):
+            try:
+                _reco_store.resolve_outcomes()
+            except Exception as exc:
+                logger.warning("Outcome resolution failed: %s", exc)
+        report = _reco_store.performance_report()
+        return _text({"performance": report})
+
+    # ─────────────────────────────────────────────────────────────────────────
+
+    elif name == "list_recommendations":
+        rows = _reco_store.all_recommendations(source=args.get("source"))
+        return _text({"count": len(rows), "recommendations": rows})
 
     # ─────────────────────────────────────────────────────────────────────────
 

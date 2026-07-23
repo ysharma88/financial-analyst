@@ -11,7 +11,7 @@ _plotly_chart_counter = [0]
 
 def _plotly_chart(fig, **kwargs):
     _plotly_chart_counter[0] += 1
-    kwargs.setdefault("use_container_width", True)
+    kwargs.setdefault("width", "stretch")
     kwargs.setdefault("key", f"_pc_{_plotly_chart_counter[0]}")
     st.plotly_chart(fig, **kwargs)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -233,7 +233,7 @@ def _auth_gate():
                 "Sign in with Google",
                 on_click=st.login,
                 kwargs={"provider": "google"},
-                use_container_width=True,
+                width="stretch",
                 type="primary",
             )
         st.stop()
@@ -283,7 +283,7 @@ with st.sidebar:
             + "</div>",
             unsafe_allow_html=True,
         )
-        st.button("Sign out", on_click=st.logout, use_container_width=True, key="_sidebar_logout")
+        st.button("Sign out", on_click=st.logout, width="stretch", key="_sidebar_logout")
 
     st.divider()
 
@@ -303,7 +303,7 @@ with st.sidebar:
     }
     with st.expander("⚡ Quick Watchlists"):
         for wl_name, wl_tickers in WATCHLISTS.items():
-            if st.button(wl_name, use_container_width=True):
+            if st.button(wl_name, width="stretch"):
                 st.session_state["_ticker_prefill"] = wl_tickers
 
     # ── Ticker input ──
@@ -343,20 +343,20 @@ with st.sidebar:
         tracker_symbol = st.text_input("Add ticker", value="", placeholder="TSLA", label_visibility="collapsed")
         tc1, tc2, tc3 = st.columns(3)
         with tc1:
-            if st.button("Add", use_container_width=True):
+            if st.button("Add", width="stretch"):
                 sym = tracker_symbol.strip().upper()
                 if sym and sym not in st.session_state["ui_tracked_symbols"]:
                     st.session_state["ui_tracked_symbols"].append(sym)
         with tc2:
-            if st.button("Load", use_container_width=True):
+            if st.button("Load", width="stretch"):
                 st.session_state["_ticker_prefill"] = ",".join(st.session_state["ui_tracked_symbols"])
                 st.rerun()
         with tc3:
-            if st.button("Clear", use_container_width=True):
+            if st.button("Clear", width="stretch"):
                 st.session_state["ui_tracked_symbols"] = []
         if st.session_state["ui_tracked_symbols"]:
             st.caption(", ".join(st.session_state["ui_tracked_symbols"]))
-            if st.button("💾 Save", use_container_width=True):
+            if st.button("💾 Save", width="stretch"):
                 os.makedirs(os.path.dirname(tracker_file_path), exist_ok=True)
                 with open(tracker_file_path, "w", encoding="utf-8") as fh:
                     json.dump({"symbols": st.session_state["ui_tracked_symbols"]}, fh, indent=2)
@@ -397,7 +397,7 @@ with st.sidebar:
 
     # ── Analyze button ──
     st.markdown("<br>", unsafe_allow_html=True)
-    analyze_btn = st.button("🔍 Analyze", type="primary", use_container_width=True)
+    analyze_btn = st.button("🔍 Analyze", type="primary", width="stretch")
 
     # ── Cache status ──
     try:
@@ -494,7 +494,7 @@ with st.sidebar:
             sent_input_ui = st.text_input("Sentiment now", value="" if inst_input_default.get("sentiment_score") is None else str(inst_input_default.get("sentiment_score")))
             rev_input_ui  = st.text_input("Earnings rev. now", value="" if inst_input_default.get("earnings_revision_percentile") is None else str(inst_input_default.get("earnings_revision_percentile")))
 
-        if st.button("Save Alert Settings", use_container_width=True):
+        if st.button("Save Alert Settings", width="stretch"):
             def _to_float_or_none(v):
                 try:
                     s = str(v).strip()
@@ -535,7 +535,7 @@ with st.sidebar:
         bot_token_ui = st.text_input("Bot Token", value=st.session_state["telegram_credentials"].get("bot_token", ""),
             type="password", help="Token from @BotFather")
         chat_id_ui = st.text_input("Chat ID", value=st.session_state["telegram_credentials"].get("chat_id", ""))
-        if st.button("Save Telegram", use_container_width=True):
+        if st.button("Save Telegram", width="stretch"):
             os.makedirs(config_dir, exist_ok=True)
             creds = {"bot_token": bot_token_ui.strip(), "chat_id": chat_id_ui.strip()}
             with open(telegram_config_path, "w", encoding="utf-8") as fh:
@@ -545,7 +545,7 @@ with st.sidebar:
             st.session_state["telegram_credentials"] = creds
             st.success("Saved.")
         test_message_ui = st.text_input("Test message", value="Test alert")
-        if st.button("Send Test", use_container_width=True):
+        if st.button("Send Test", width="stretch"):
             token_for_test = bot_token_ui.strip() or st.session_state["telegram_credentials"].get("bot_token", "")
             chat_for_test  = chat_id_ui.strip()   or st.session_state["telegram_credentials"].get("chat_id", "")
             if not token_for_test or not chat_for_test:
@@ -574,7 +574,7 @@ with st.sidebar:
         discord_token_ui = st.text_input("Bot Token", value=st.session_state["discord_credentials"].get("bot_token", ""),
             type="password")
         discord_channel_ui = st.text_input("Channel ID (optional)", value=st.session_state["discord_credentials"].get("channel_id", ""))
-        if st.button("Save Discord", use_container_width=True):
+        if st.button("Save Discord", width="stretch"):
             os.makedirs(config_dir, exist_ok=True)
             _dc = {"bot_token": discord_token_ui.strip(), "channel_id": discord_channel_ui.strip()}
             with open(discord_config_path, "w", encoding="utf-8") as _fh:
@@ -588,7 +588,7 @@ with st.sidebar:
         _bot_running = _proc is not None and _proc.poll() is None
         if _bot_running:
             st.success("🟢 Bot running")
-            if st.button("🛑 Stop", use_container_width=True):
+            if st.button("🛑 Stop", width="stretch"):
                 try: _proc.terminate(); _proc.wait(timeout=5)
                 except Exception: pass
                 st.session_state["discord_proc"] = None
@@ -597,7 +597,7 @@ with st.sidebar:
             if _proc is not None:
                 st.warning("⚠️ Bot stopped unexpectedly.")
                 st.session_state["discord_proc"] = None
-            if st.button("▶️ Start Bot", use_container_width=True):
+            if st.button("▶️ Start Bot", width="stretch"):
                 _token = discord_token_ui.strip() or st.session_state["discord_credentials"].get("bot_token", "")
                 _ch_id = discord_channel_ui.strip() or st.session_state["discord_credentials"].get("channel_id", "")
                 if not _token:
@@ -1993,6 +1993,21 @@ def render_stock_detail(ticker: str, data: dict):
         sr_levels=getattr(tech_result, 'support_resistance', []),
     )
 
+    # Persist the verdict so we can later measure predictive accuracy
+    # (hit-rate / IC via recommendations_store.performance_report()).
+    # Best-effort: never let tracking break the UI.
+    try:
+        import recommendations_store as _reco_store
+
+        _reco_store.record_verdict(
+            ticker=ticker,
+            verdict=verdict,
+            price=company_info.get("price"),
+            source="app",
+        )
+    except Exception:
+        pass  # tracking is best-effort; never break the UI
+
     # Header metrics row
     col1, col2, col3, col4, col5 = st.columns(5)
     price = company_info.get("price")
@@ -2159,11 +2174,11 @@ def render_stock_detail(ticker: str, data: dict):
         st.divider()
         g1, g2, g3 = st.columns(3)
         with g1:
-            _plotly_chart(create_gauge(fund_result.overall_score, "Fundamental"), use_container_width=True)
+            _plotly_chart(create_gauge(fund_result.overall_score, "Fundamental"), width="stretch")
         with g2:
-            _plotly_chart(create_gauge(tech_result.overall_score, "Technical"), use_container_width=True)
+            _plotly_chart(create_gauge(tech_result.overall_score, "Technical"), width="stretch")
         with g3:
-            _plotly_chart(create_gauge(verdict.composite_score, "Multi-Factor"), use_container_width=True)
+            _plotly_chart(create_gauge(verdict.composite_score, "Multi-Factor"), width="stretch")
 
         # Show any module errors so they're not silently hidden
         module_errors = data.get("_module_errors", {})
@@ -2246,7 +2261,7 @@ def render_stock_detail(ticker: str, data: dict):
                     ni_dates = sorted(ni_series.keys())
                     trend_fig.add_trace(go.Bar(x=ni_dates, y=[ni_series[d]/1e9 for d in ni_dates], name="Net Income ($B)", marker_color="#66BB6A"))
                 trend_fig.update_layout(template="plotly_dark", height=280, barmode="group", margin=dict(l=10, r=10, t=30, b=10), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", yaxis_title="$B")
-                _plotly_chart(trend_fig, use_container_width=True)
+                _plotly_chart(trend_fig, width="stretch")
 
         st.divider()
         st.markdown("##### Governance & Red Flags")
@@ -2348,7 +2363,7 @@ def render_stock_detail(ticker: str, data: dict):
                 z_clean = [[v if v is not None else 0 for v in row] for row in z_vals]
                 sen_fig = go.Figure(go.Heatmap(z=z_clean, x=[f"Growth {g:+.1f}%" for g in grow_ds], y=[f"WACC {w:+.1f}%" for w in wacc_ds], colorscale="RdYlGn", text=[[f"${v:.0f}" if v else "N/A" for v in row] for row in z_clean], texttemplate="%{text}", showscale=True))
                 sen_fig.update_layout(template="plotly_dark", height=280, margin=dict(l=10, r=10, t=30, b=10), paper_bgcolor="rgba(0,0,0,0)", title=f"Current Price: ${price_now:.2f}" if price_now else "")
-                _plotly_chart(sen_fig, use_container_width=True)
+                _plotly_chart(sen_fig, width="stretch")
         elif dcf and getattr(dcf, "error", None):
             st.info(f"DCF not computed: {dcf.error}")
         else:
@@ -2416,7 +2431,7 @@ def render_stock_detail(ticker: str, data: dict):
                     "Market Cap": format_large_number(p.market_cap),
                 })
             peer_df = pd.DataFrame(peer_rows)
-            st.dataframe(peer_df, use_container_width=True, hide_index=True)
+            st.dataframe(peer_df, width="stretch", hide_index=True)
             if peer_comps_result.error:
                 st.caption(f"⚠️ {peer_comps_result.error}")
 
@@ -2476,7 +2491,7 @@ def render_stock_detail(ticker: str, data: dict):
                 display_full = full_df.drop(columns=["_is_subject"])
                 st.dataframe(
                     display_full.style.apply(_highlight_subject, axis=1, subset=display_full.columns),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -2546,7 +2561,7 @@ def render_stock_detail(ticker: str, data: dict):
                             plot_bgcolor="rgba(0,0,0,0)",
                             showlegend=False,
                         )
-                        _plotly_chart(bar_fig, use_container_width=True)
+                        _plotly_chart(bar_fig, width="stretch")
         else:
             st.info("Peer comparison data unavailable.")
 
@@ -2556,7 +2571,7 @@ def render_stock_detail(ticker: str, data: dict):
             st.divider()
             fig_pt = create_price_target_chart(current_price, analyst_targets)
             if fig_pt:
-                _plotly_chart(fig_pt, use_container_width=True)
+                _plotly_chart(fig_pt, width="stretch")
             at_cols = st.columns(4)
             at_cols[0].metric("Analyst Low", f"${analyst_targets.get('low',0):.2f}" if analyst_targets.get('low') else "N/A")
             at_cols[1].metric("Analyst Mean", f"${analyst_targets.get('mean',0):.2f}" if analyst_targets.get('mean') else "N/A")
@@ -2566,8 +2581,8 @@ def render_stock_detail(ticker: str, data: dict):
     # ── TAB 4: TIMING ──
     with tab_timing:
         sr_levels = getattr(tech_result, 'support_resistance', [])
-        _plotly_chart(create_price_chart(chart_df, ticker, sr_levels=sr_levels), use_container_width=True)
-        _plotly_chart(create_volume_chart(chart_df), use_container_width=True)
+        _plotly_chart(create_price_chart(chart_df, ticker, sr_levels=sr_levels), width="stretch")
+        _plotly_chart(create_volume_chart(chart_df), width="stretch")
 
         if sr_levels:
             st.markdown("##### Support & Resistance Levels")
@@ -2860,7 +2875,7 @@ def render_stock_detail(ticker: str, data: dict):
                 chain_summary = getattr(opt, "chain_summary", []) or []
                 if chain_summary:
                     chain_df = pd.DataFrame(chain_summary)
-                    st.dataframe(chain_df, use_container_width=True, hide_index=True)
+                    st.dataframe(chain_df, width="stretch", hide_index=True)
                 else:
                     st.info("Options chain data unavailable.")
                 # IV skew chart: ATM vs wings
@@ -2880,7 +2895,7 @@ def render_stock_detail(ticker: str, data: dict):
                                                    title="IV Skew by Strike",
                                                    xaxis_title="Strike", yaxis_title="IV %",
                                                    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-                            _plotly_chart(skew_fig, use_container_width=True)
+                            _plotly_chart(skew_fig, width="stretch")
                     except Exception:
                         pass
         else:
@@ -2954,7 +2969,7 @@ def render_stock_detail(ticker: str, data: dict):
                                                   title="GEX Walls & Trapdoors ($M)",
                                                   paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                                                   showlegend=False)
-                            _plotly_chart(gex_bar, use_container_width=True)
+                            _plotly_chart(gex_bar, width="stretch")
 
             with ir_sm_col:
                 st.markdown("**Smart Money (13F)**")
@@ -3091,7 +3106,7 @@ def render_stock_detail(ticker: str, data: dict):
                         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                     )
-                    _plotly_chart(lm_fig, use_container_width=True)
+                    _plotly_chart(lm_fig, width="stretch")
 
                 # Flags list
                 if fr_verdict:
@@ -3260,7 +3275,7 @@ def render_stock_detail(ticker: str, data: dict):
                                     "House": getattr(ct, "house", "?"),
                                 })
                             if cong_rows:
-                                st.dataframe(pd.DataFrame(cong_rows), use_container_width=True, hide_index=True)
+                                st.dataframe(pd.DataFrame(cong_rows), width="stretch", hide_index=True)
                 else:
                     st.info("Congressional trades data unavailable.")
 
@@ -3277,7 +3292,7 @@ def render_stock_detail(ticker: str, data: dict):
             if _analyst_targets and _current_price_ai:
                 _fig_pt2 = create_price_target_chart(_current_price_ai, _analyst_targets)
                 if _fig_pt2:
-                    _plotly_chart(_fig_pt2, use_container_width=True)
+                    _plotly_chart(_fig_pt2, width="stretch")
                 ai_m = st.columns(5)
                 ai_m[0].metric("Current Price", f"${_current_price_ai:.2f}")
                 ai_m[1].metric("Analyst Mean", f"${_analyst_targets.get('mean', 0):.2f}" if _analyst_targets.get('mean') else "N/A")
@@ -3290,7 +3305,7 @@ def render_stock_detail(ticker: str, data: dict):
                 st.markdown("**Analyst Recommendation Distribution**")
                 _rec_fig = create_recommendations_chart(_rec_summary)
                 if _rec_fig:
-                    _plotly_chart(_rec_fig, use_container_width=True)
+                    _plotly_chart(_rec_fig, width="stretch")
                 # Latest period summary boxes
                 try:
                     _latest_rec = _rec_summary.iloc[0] if hasattr(_rec_summary, "iloc") else None
@@ -3321,25 +3336,25 @@ def render_stock_detail(ticker: str, data: dict):
                 st.markdown("**Recent Analyst Actions**")
                 try:
                     ud_display = _upgrades.reset_index(drop=False) if hasattr(_upgrades, "reset_index") else _upgrades
-                    st.dataframe(ud_display.head(15), use_container_width=True, hide_index=True)
+                    st.dataframe(ud_display.head(15), width="stretch", hide_index=True)
                 except Exception:
-                    st.dataframe(_upgrades.head(15) if hasattr(_upgrades, "head") else _upgrades, use_container_width=True, hide_index=True)
+                    st.dataframe(_upgrades.head(15) if hasattr(_upgrades, "head") else _upgrades, width="stretch", hide_index=True)
 
             # Institutional holders table
             if _inst_holders is not None and len(_inst_holders) > 0:
                 st.markdown("**Top Institutional Holders**")
                 try:
-                    st.dataframe(_inst_holders.head(15), use_container_width=True, hide_index=True)
+                    st.dataframe(_inst_holders.head(15), width="stretch", hide_index=True)
                 except Exception:
-                    st.dataframe(_inst_holders, use_container_width=True, hide_index=True)
+                    st.dataframe(_inst_holders, width="stretch", hide_index=True)
 
             # Mutual fund holders table
             if _mf_holders is not None and len(_mf_holders) > 0:
                 st.markdown("**Top Mutual Fund Holders**")
                 try:
-                    st.dataframe(_mf_holders.head(15), use_container_width=True, hide_index=True)
+                    st.dataframe(_mf_holders.head(15), width="stretch", hide_index=True)
                 except Exception:
-                    st.dataframe(_mf_holders, use_container_width=True, hide_index=True)
+                    st.dataframe(_mf_holders, width="stretch", hide_index=True)
 
         cal = data.get("event_calendar", {})
         if cal:
@@ -3538,7 +3553,7 @@ if analyze_btn:
         st.markdown("<br>", unsafe_allow_html=True)
 
         # ── PDF export ──
-        if st.button("📄 Export PDF Report", use_container_width=False):
+        if st.button("📄 Export PDF Report", width="content"):
             try:
                 from pdf_export import generate_report
                 pdf_bytes = generate_report(
@@ -3711,20 +3726,20 @@ if analyze_btn:
 
         st.dataframe(
             display_df.style.applymap(color_score, subset=["Overall Score", "Fund. Score", "Tech. Score"]),
-            use_container_width=True,
+            width="stretch",
             height=min(600, 60 + len(display_df) * 38),
         )
 
     # ---- Comparison charts ----
     with tab_compare:
         st.markdown("#### Score Comparison")
-        _plotly_chart(create_comparison_bar(stock_results), use_container_width=True)
+        _plotly_chart(create_comparison_bar(stock_results), width="stretch")
 
         st.markdown("#### Price Performance")
-        _plotly_chart(create_normalized_price_chart(stock_results, period), use_container_width=True)
+        _plotly_chart(create_normalized_price_chart(stock_results, period), width="stretch")
 
         st.markdown("#### Category Radar Overlay")
-        _plotly_chart(create_multi_radar(stock_results), use_container_width=True)
+        _plotly_chart(create_multi_radar(stock_results), width="stretch")
 
         st.markdown("#### Key Metrics Comparison")
         metric_charts = [
@@ -3739,7 +3754,7 @@ if analyze_btn:
         for i, (name, key, fmt) in enumerate(metric_charts):
             fig = create_metric_comparison_chart(stock_results, name, key, fmt)
             if fig:
-                _plotly_chart(fig, use_container_width=True)
+                _plotly_chart(fig, width="stretch")
 
     # ---- Deep Dive ----
     with tab_deep:

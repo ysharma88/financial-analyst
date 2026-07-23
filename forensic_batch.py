@@ -22,9 +22,9 @@ from dcf_model import DCFValuator
 from options_analysis import OptionsAnalyzer
 from peer_comps import PeerComparator
 
-TICKERS = ["META", "MSFT", "NFLX", "TEAM", "TSLA", "BABA", "IBKR"]
+TICKERS = ["BABA", "NVDA", "TSLA", "META", "NFLX", "MSFT", "UBER", "GOOGL", "AMZN", "IBKR", "INTC", "TEAM", "AMD", "TSM", "AAPL", "NKE", "ONON"]
 
-HOLDINGS = ["META", "MSFT", "IBKR", "NFLX", "TEAM", "TSLA", "BABA"]
+HOLDINGS = ["BABA", "NVDA", "TSLA", "META", "NFLX", "MSFT", "UBER", "GOOGL", "AMZN", "IBKR", "INTC", "TEAM", "AMD", "TSM", "AAPL", "NKE", "ONON"]
 
 def fmt_pct(v):
     if v is None:
