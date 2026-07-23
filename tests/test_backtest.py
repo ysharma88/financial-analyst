@@ -259,6 +259,27 @@ class TestBackendSelection:
         assert store.is_postgres() is False
 
 
+class TestMaintenance:
+
+    def test_delete_source_removes_rows_and_outcomes(self, store):
+        def lookup(t, iso):
+            return 110.0 if iso != "2024-01-01" else 100.0
+
+        store.record("DDD", "BUY", 0.4, price_at_reco=100.0,
+                     as_of_date="2024-01-01", source="tmp")
+        from datetime import date as _date
+        store.resolve_outcomes(price_lookup=lookup, horizons_days=(30,),
+                               today=_date(2024, 3, 1))
+        removed = store.delete_source("tmp")
+        assert removed == 1
+        assert store.all_recommendations(source="tmp") == []
+
+    def test_smoke_test_passes_on_sqlite(self, store):
+        assert store.smoke_test() is True
+        # smoke cleans up after itself
+        assert store.all_recommendations(source="__smoke__") == []
+
+
 # ---------------------------------------------------------------------------
 # Spearman helper
 # ---------------------------------------------------------------------------

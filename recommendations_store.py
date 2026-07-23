@@ -428,3 +428,122 @@ def _rank(values: list[float]) -> list[float]:
             ranks[order[k]] = avg_rank
         i = j + 1
     return ranks
+
+
+# ---------------------------------------------------------------------------
+# Maintenance + CLI
+# ---------------------------------------------------------------------------
+
+def delete_source(source: str) -> int:
+    """Delete all recommendations (and their outcomes) for a given source.
+
+    Returns the number of recommendation rows removed. Used by the smoke test
+    to clean up after itself; also handy for purging backtest-generated rows.
+    """
+    con, ph, _ = _connect()
+    try:
+        cur = con.cursor()
+        cur.execute(f"SELECT id FROM recommendations WHERE source={ph}", (source,))
+        ids = [r[0] for r in cur.fetchall()]
+        for rid in ids:
+            cur.execute(f"DELETE FROM outcomes WHERE recommendation_id={ph}", (rid,))
+        cur.execute(f"DELETE FROM recommendations WHERE source={ph}", (source,))
+        con.commit()
+        return len(ids)
+    finally:
+        con.close()
+
+
+def _describe_backend() -> str:
+    if is_postgres():
+        url = _database_url() or ""
+        # redact credentials for display
+        safe = url
+        if "@" in url and "://" in url:
+            scheme, rest = url.split("://", 1)
+            safe = f"{scheme}://***@{rest.split('@', 1)[1]}"
+        return f"postgres ({safe})"
+    return f"sqlite ({_db_path()})"
+
+
+def smoke_test() -> bool:
+    """Self-check the active backend end-to-end: connect, record, read,
+    resolve an outcome (offline fake price), report — then clean up.
+
+    Returns True on success. Run after configuring DATABASE_URL to verify a
+    new persistent store works: ``python recommendations_store.py --smoke``.
+    """
+    src = "__smoke__"
+    print(f"Backend: {_describe_backend()}")
+    try:
+        # 1. record
+        rid = record("__SMOKE__", "BUY", composite_score=0.42, price_at_reco=100.0,
+                     as_of_date="2000-01-01", source=src)
+        assert rid and rid != -1, "record() returned no id"
+        print(f"  record()   -> id={rid} OK")
+
+        # 2. read back
+        rows = [r for r in all_recommendations(source=src) if r["ticker"] == "__SMOKE__"]
+        assert rows, "recorded row not found on read-back"
+        print(f"  read       -> {len(rows)} row(s) OK")
+
+        # 3. resolve outcome with an offline fake price (+10% at 30d)
+        def _fake_price(ticker, iso):
+            return 110.0 if iso != "2000-01-01" else 100.0
+
+        written = resolve_outcomes(price_lookup=_fake_price, horizons_days=(30,),
+                                   today=date(2000, 3, 1))
+        print(f"  resolve    -> {written} outcome(s) OK")
+
+        # 4. report
+        report = [p for p in performance_report(horizons_days=(30,)) if p.action == "BUY"]
+        print(f"  report     -> {len(report)} action row(s) OK")
+
+        print("SMOKE PASSED")
+        return True
+    except Exception as exc:
+        print(f"SMOKE FAILED: {type(exc).__name__}: {exc}")
+        return False
+    finally:
+        removed = delete_source(src)
+        print(f"  cleanup    -> removed {removed} smoke row(s)")
+
+
+def _main(argv=None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(description="Recommendation store maintenance / inspection")
+    p.add_argument("--smoke", action="store_true", help="run an end-to-end backend self-check")
+    p.add_argument("--resolve", action="store_true", help="resolve matured outcomes (needs network)")
+    p.add_argument("--report", action="store_true", help="print the performance report")
+    p.add_argument("--list", dest="list_src", nargs="?", const="__all__",
+                   help="list recommendations (optionally filter by source)")
+    p.add_argument("--purge-source", help="delete all rows for a given source")
+    args = p.parse_args(argv)
+
+    if args.smoke:
+        return 0 if smoke_test() else 1
+    if args.purge_source:
+        print(f"Removed {delete_source(args.purge_source)} rows for source={args.purge_source}")
+        return 0
+    if args.resolve:
+        print(f"Resolved {resolve_outcomes()} new outcome(s).")
+    if args.list_src is not None:
+        source = None if args.list_src == "__all__" else args.list_src
+        rows = all_recommendations(source=source)
+        print(f"{len(rows)} recommendation(s):")
+        for r in rows:
+            print(f"  {r['as_of_date']}  {r['ticker']:<8} {r['action']:<12} "
+                  f"score={r['composite_score']}  src={r['source']}")
+    if args.report or (not any([args.resolve, args.list_src is not None])):
+        print(f"Backend: {_describe_backend()}")
+        for perf in performance_report():
+            hr = f"{perf.hit_rate:.1%}" if perf.hit_rate is not None else "n/a"
+            ic = f"{perf.information_coefficient:+.3f}" if perf.information_coefficient is not None else "n/a"
+            print(f"  {perf.horizon_days:>4}d  {perf.action:<12} n={perf.n:<4} "
+                  f"mean={perf.mean_return:+.2%}  hit={hr}  IC={ic}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
