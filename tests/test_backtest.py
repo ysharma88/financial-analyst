@@ -235,6 +235,30 @@ class TestRecommendationsStore:
         assert written == 0
 
 
+class TestBackendSelection:
+
+    def test_sqlite_by_default(self, store, monkeypatch):
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        assert store.is_postgres() is False
+        con, ph, dialect = store._connect()
+        try:
+            assert dialect == "sqlite" and ph == "?"
+        finally:
+            con.close()
+
+    def test_postgres_detected_from_url(self, store, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "postgres://user:pw@host:5432/db")
+        assert store.is_postgres() is True
+
+    def test_postgresql_scheme_detected(self, store, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user@host/db")
+        assert store.is_postgres() is True
+
+    def test_non_pg_url_stays_sqlite(self, store, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "mysql://x")
+        assert store.is_postgres() is False
+
+
 # ---------------------------------------------------------------------------
 # Spearman helper
 # ---------------------------------------------------------------------------

@@ -19,3 +19,7 @@ scipy>=1.11.0
 # mcp>=1.0.0
 # uvicorn>=0.30.0
 # starlette>=0.40.0
+
+# Durable recommendation tracking (optional — only needed when DATABASE_URL
+# points at Postgres instead of the default local SQLite file)
+# psycopg2-binary>=2.9.0

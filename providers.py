@@ -16,14 +16,19 @@ the same ``PriceProvider`` seam later.
 from __future__ import annotations
 
 import io
+import json
 import logging
+import os
 from datetime import date, datetime, timedelta
 from typing import Optional, Protocol
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+_OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 
 # yfinance period string -> approximate lookback in days. 'max' / unknown -> None.
 _PERIOD_DAYS = {
@@ -130,9 +135,74 @@ def parse_stooq_csv(text: str, start: Optional[date] = None) -> pd.DataFrame:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df = df.dropna(subset=["Close"])
 
+    return _finalize_frame(df, start)
+
+
+def _finalize_frame(df: pd.DataFrame, start: Optional[date]) -> pd.DataFrame:
+    """Coerce to numeric OHLCV, sort ascending, drop no-close rows, trim by start."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    keep = [c for c in _OHLCV if c in df.columns]
+    df = df[keep].copy()
+    for c in keep:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["Close"]).sort_index()
     if start is not None and not df.empty:
         df = df[df.index >= pd.Timestamp(start)]
     return df
+
+
+def parse_alphavantage_csv(text: str, start: Optional[date] = None) -> pd.DataFrame:
+    """Parse Alpha Vantage TIME_SERIES_DAILY CSV (datatype=csv) into OHLCV.
+
+    Columns arrive as timestamp,open,high,low,close,volume (newest first).
+    """
+    if not text or "timestamp" not in text.splitlines()[0]:
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(io.StringIO(text))
+    except Exception:
+        return pd.DataFrame()
+    if df.empty or "timestamp" not in df.columns:
+        return pd.DataFrame()
+    df = df.rename(columns={
+        "timestamp": "Date", "open": "Open", "high": "High",
+        "low": "Low", "close": "Close", "volume": "Volume",
+    })
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["Date"]).set_index("Date")
+    return _finalize_frame(df, start)
+
+
+def parse_fmp_json(payload, start: Optional[date] = None) -> pd.DataFrame:
+    """Parse FMP historical-price-full JSON into OHLCV.
+
+    Accepts the raw JSON string or an already-decoded dict/list. Expects a
+    ``historical`` list of {date, open, high, low, close, volume} records.
+    """
+    if isinstance(payload, (str, bytes)):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return pd.DataFrame()
+    if isinstance(payload, dict):
+        records = payload.get("historical", [])
+    elif isinstance(payload, list):
+        records = payload
+    else:
+        records = []
+    if not records:
+        return pd.DataFrame()
+    df = pd.DataFrame(records)
+    if "date" not in df.columns:
+        return pd.DataFrame()
+    df = df.rename(columns={
+        "date": "Date", "open": "Open", "high": "High",
+        "low": "Low", "close": "Close", "volume": "Volume",
+    })
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["Date"]).set_index("Date")
+    return _finalize_frame(df, start)
 
 
 # ---------------------------------------------------------------------------
@@ -180,18 +250,96 @@ class StooqProvider:
 
 
 # ---------------------------------------------------------------------------
+# Alpha Vantage provider (network, keyed)
+# ---------------------------------------------------------------------------
+
+_AV_URL = ("https://www.alphavantage.co/query?function=TIME_SERIES_DAILY"
+           "&symbol={symbol}&outputsize=full&datatype=csv&apikey={key}")
+
+
+def _http_get(url: str, timeout: int = 15) -> Optional[str]:
+    try:
+        req = Request(url, headers={"User-Agent": "financial-analyst/1.0"})
+        with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https hosts
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.warning("HTTP GET failed: %s", exc)
+        return None
+
+
+def fetch_alphavantage_history(ticker: str, period: str = "1y",
+                               interval: str = "1d", timeout: int = 15) -> pd.DataFrame:
+    """Fetch daily OHLCV from Alpha Vantage. Requires ALPHAVANTAGE_API_KEY."""
+    if stooq_interval(interval) != "d":  # only daily supported here
+        return pd.DataFrame()
+    key = os.environ.get("ALPHAVANTAGE_API_KEY")
+    if not key:
+        return pd.DataFrame()
+    text = _http_get(_AV_URL.format(symbol=quote(ticker.upper()), key=key), timeout)
+    if not text:
+        return pd.DataFrame()
+    if "Error Message" in text or "Note" in text.splitlines()[0:1]:
+        logger.warning("Alpha Vantage: rate-limited or bad symbol for %s", ticker)
+        return pd.DataFrame()
+    return parse_alphavantage_csv(text, start=period_start(period))
+
+
+class AlphaVantageProvider:
+    name = "alphavantage"
+
+    def get_history(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
+        return fetch_alphavantage_history(ticker, period, interval)
+
+
+# ---------------------------------------------------------------------------
+# Financial Modeling Prep provider (network, keyed)
+# ---------------------------------------------------------------------------
+
+_FMP_URL = ("https://financialmodelingprep.com/api/v3/historical-price-full/"
+            "{symbol}?apikey={key}")
+
+
+def fetch_fmp_history(ticker: str, period: str = "1y",
+                      interval: str = "1d", timeout: int = 15) -> pd.DataFrame:
+    """Fetch daily OHLCV from Financial Modeling Prep. Requires FMP_API_KEY."""
+    if stooq_interval(interval) != "d":
+        return pd.DataFrame()
+    key = os.environ.get("FMP_API_KEY")
+    if not key:
+        return pd.DataFrame()
+    text = _http_get(_FMP_URL.format(symbol=quote(ticker.upper()), key=key), timeout)
+    if not text:
+        return pd.DataFrame()
+    return parse_fmp_json(text, start=period_start(period))
+
+
+class FMPProvider:
+    name = "fmp"
+
+    def get_history(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
+        return fetch_fmp_history(ticker, period, interval)
+
+
+# ---------------------------------------------------------------------------
 # Fallback chain
 # ---------------------------------------------------------------------------
 
 def _default_providers() -> list[PriceProvider]:
     """Ordered list of fallback providers to try after yfinance.
 
-    Stooq is free/no-key (works from most residential IPs and many deploys).
-    Add key-based providers here to make production robust, e.g. wrap an
-    Alpha Vantage / FMP / Tiingo client behind ``PriceProvider`` and append it
-    when its API key env var is present.
+    Keyed providers (more reliable, incl. on datacenter IPs) come first when
+    their API keys are configured; Stooq (free, no key) is the last-resort
+    fallback. Set ``ALPHAVANTAGE_API_KEY`` / ``FMP_API_KEY`` to enable the
+    keyed sources — recommended for production deployments where yfinance and
+    Stooq are frequently rate-limited or IP-blocked.
     """
-    return [StooqProvider()]
+    chain: list[PriceProvider] = []
+    if os.environ.get("ALPHAVANTAGE_API_KEY"):
+        chain.append(AlphaVantageProvider())
+    if os.environ.get("FMP_API_KEY"):
+        chain.append(FMPProvider())
+    chain.append(StooqProvider())
+    return chain
 
 
 def fallback_history(

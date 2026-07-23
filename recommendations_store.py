@@ -47,20 +47,63 @@ def _db_path() -> str:
     return os.environ.get("RECOMMENDATIONS_DB", _DEFAULT_DB)
 
 
-def _conn() -> sqlite3.Connection:
+def _database_url() -> Optional[str]:
+    url = (os.environ.get("DATABASE_URL") or "").strip()
+    return url or None
+
+
+def is_postgres() -> bool:
+    """True when DATABASE_URL points at Postgres (durable, cross-redeploy)."""
+    url = _database_url()
+    return bool(url and url.split("://", 1)[0].lower() in ("postgres", "postgresql"))
+
+
+def _connect():
+    """Open a connection. Returns (connection, placeholder, dialect).
+
+    Default backend is local SQLite (ephemeral on some PaaS). Set
+    ``DATABASE_URL=postgres://…`` for a durable store that survives redeploys;
+    requires ``psycopg2`` (or ``psycopg``) to be installed.
+
+    All callers use ``con.cursor()`` (not ``con.execute``) so the same code
+    path works for both sqlite3 and psycopg.
+    """
+    if is_postgres():
+        try:
+            import psycopg2 as _pg  # type: ignore
+        except Exception:
+            try:
+                import psycopg as _pg  # type: ignore  # psycopg v3
+            except Exception as exc:  # pragma: no cover - depends on env
+                raise RuntimeError(
+                    "DATABASE_URL is Postgres but neither psycopg2 nor psycopg "
+                    "is installed. Run: pip install psycopg2-binary"
+                ) from exc
+        con = _pg.connect(_database_url())
+        _ensure_schema(con, "postgres")
+        return con, "%s", "postgres"
+
     path = _db_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path, check_same_thread=False)
-    con.execute(
-        """
+    _ensure_schema(con, "sqlite")
+    return con, "?", "sqlite"
+
+
+def _ensure_schema(con, dialect: str) -> None:
+    id_type = "BIGSERIAL PRIMARY KEY" if dialect == "postgres" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    num = "DOUBLE PRECISION" if dialect == "postgres" else "REAL"
+    cur = con.cursor()
+    cur.execute(
+        f"""
         CREATE TABLE IF NOT EXISTS recommendations (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            id              {id_type},
             ticker          TEXT NOT NULL,
             as_of_date      TEXT NOT NULL,
             action          TEXT NOT NULL,
-            composite_score REAL,
+            composite_score {num},
             confidence      TEXT,
-            price_at_reco   REAL,
+            price_at_reco   {num},
             pillar_scores   TEXT,
             source          TEXT NOT NULL DEFAULT 'app',
             created_at      TEXT NOT NULL,
@@ -68,21 +111,19 @@ def _conn() -> sqlite3.Connection:
         )
         """
     )
-    con.execute(
-        """
+    cur.execute(
+        f"""
         CREATE TABLE IF NOT EXISTS outcomes (
             recommendation_id INTEGER NOT NULL,
             horizon_days      INTEGER NOT NULL,
-            forward_return    REAL,
-            price_end         REAL,
+            forward_return    {num},
+            price_end         {num},
             resolved_at       TEXT NOT NULL,
-            PRIMARY KEY (recommendation_id, horizon_days),
-            FOREIGN KEY (recommendation_id) REFERENCES recommendations(id)
+            PRIMARY KEY (recommendation_id, horizon_days)
         )
         """
     )
     con.commit()
-    return con
 
 
 # ---------------------------------------------------------------------------
@@ -106,14 +147,15 @@ def record(
     idempotent.
     """
     as_of_date = as_of_date or date.today().isoformat()
-    con = _conn()
+    con, ph, _ = _connect()
     try:
-        con.execute(
-            """
+        cur = con.cursor()
+        cur.execute(
+            f"""
             INSERT INTO recommendations
                 (ticker, as_of_date, action, composite_score, confidence,
                  price_at_reco, pillar_scores, source, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             ON CONFLICT(ticker, as_of_date, source) DO UPDATE SET
                 action=excluded.action,
                 composite_score=excluded.composite_score,
@@ -135,10 +177,11 @@ def record(
             ),
         )
         con.commit()
-        row = con.execute(
-            "SELECT id FROM recommendations WHERE ticker=? AND as_of_date=? AND source=?",
+        cur.execute(
+            f"SELECT id FROM recommendations WHERE ticker={ph} AND as_of_date={ph} AND source={ph}",
             (ticker.upper(), as_of_date, source),
-        ).fetchone()
+        )
+        row = cur.fetchone()
         return int(row[0]) if row else -1
     finally:
         con.close()
@@ -176,18 +219,18 @@ def record_verdict(ticker: str, verdict: Any, price: Optional[float] = None,
 # ---------------------------------------------------------------------------
 
 def all_recommendations(source: Optional[str] = None) -> list[dict]:
-    con = _conn()
+    con, ph, _ = _connect()
     try:
+        cur = con.cursor()
         if source:
-            rows = con.execute(
-                "SELECT * FROM recommendations WHERE source=? ORDER BY as_of_date",
+            cur.execute(
+                f"SELECT * FROM recommendations WHERE source={ph} ORDER BY as_of_date",
                 (source,),
-            ).fetchall()
+            )
         else:
-            rows = con.execute(
-                "SELECT * FROM recommendations ORDER BY as_of_date"
-            ).fetchall()
-        cols = [c[0] for c in con.execute("SELECT * FROM recommendations LIMIT 0").description]
+            cur.execute("SELECT * FROM recommendations ORDER BY as_of_date")
+        rows = cur.fetchall()
+        cols = [c[0] for c in cur.description]
         out = []
         for r in rows:
             d = dict(zip(cols, r))
@@ -222,8 +265,9 @@ def resolve_outcomes(
     today = today or date.today()
     written = 0
     recos = all_recommendations()
-    con = _conn()
+    con, ph, _ = _connect()
     try:
+        cur = con.cursor()
         for r in recos:
             base_price = r.get("price_at_reco")
             as_of = datetime.fromisoformat(r["as_of_date"]).date()
@@ -235,21 +279,21 @@ def resolve_outcomes(
                 end_date = as_of + timedelta(days=h)
                 if end_date > today:
                     continue  # not matured yet
-                already = con.execute(
-                    "SELECT 1 FROM outcomes WHERE recommendation_id=? AND horizon_days=?",
+                cur.execute(
+                    f"SELECT 1 FROM outcomes WHERE recommendation_id={ph} AND horizon_days={ph}",
                     (r["id"], h),
-                ).fetchone()
-                if already:
+                )
+                if cur.fetchone():
                     continue
                 end_price = price_lookup(r["ticker"], end_date.isoformat())
                 if not end_price or base_price <= 0:
                     continue
                 fwd = end_price / base_price - 1.0
-                con.execute(
-                    """
+                cur.execute(
+                    f"""
                     INSERT INTO outcomes
                         (recommendation_id, horizon_days, forward_return, price_end, resolved_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES ({ph}, {ph}, {ph}, {ph}, {ph})
                     """,
                     (r["id"], h, fwd, end_price,
                      datetime.utcnow().isoformat(timespec="seconds")),
@@ -301,15 +345,17 @@ def performance_report(
       return across *all* recommendations at that horizon — the standard
       cross-sectional signal-quality measure.
     """
-    con = _conn()
+    con, _, _ = _connect()
     try:
-        rows = con.execute(
+        cur = con.cursor()
+        cur.execute(
             """
             SELECT r.action, r.composite_score, o.horizon_days, o.forward_return
             FROM recommendations r
             JOIN outcomes o ON o.recommendation_id = r.id
             """
-        ).fetchall()
+        )
+        rows = cur.fetchall()
     finally:
         con.close()
 
