@@ -1,0 +1,39 @@
+# ---- Secrets (NEVER commit) ----
+.env
+.env.*
+*.key
+*.pem
+
+# ---- Caches / generated data ----
+cache/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ---- OS / editor ----
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# ---- Google Drive / iCloud conflict litter (defensive) ----
+* (1).py
+* (2).py
+* (3).py
+* (4).py
+* (5).py
+* (6).py
+*.icloud
