@@ -83,20 +83,22 @@ class OptionsAnalyzer:
             result.error = "Empty options chain"
             return
 
-        # HONESTY GATE — yfinance frequently returns a "chain" that is structurally
-        # present but garbage: all-zero bid/ask, zero open interest everywhere, and
-        # impossible implied vols (yfinance's 1e-5 placeholder, or absurd >500% IV).
-        # Computing avg_iv / max_pain / a "Sell Premium" signal on that produces a
-        # confident-looking number built on nothing. Refuse instead: set .error and
-        # bail, so the UI/MCP shows N/A rather than a fabricated read.
-        usable, why = self._chain_is_usable(calls, puts)
-        if not usable:
-            result.error = f"Options chain unusable ({why}); yfinance data unreliable — treat as N/A"
-            return
-
         current_price = None
         if history is not None and len(history) > 0:
             current_price = float(history["Close"].iloc[-1])
+
+        # HONESTY GATE — yfinance frequently returns a "chain" that is structurally
+        # present but garbage: all-zero bid/ask, zero open interest everywhere, and
+        # impossible implied vols (yfinance's 1e-5 placeholder, or absurd >500% IV).
+        # It also returns STALE snapshots when the market is closed: OI persists and
+        # only deep-ITM/OTM contracts carry a lingering two-sided quote, whose "IV"
+        # is meaningless as an ATM read. Computing avg_iv / a "Sell Premium" signal
+        # on either produces a confident number built on nothing. Refuse instead:
+        # set .error and bail, so the UI/MCP shows N/A rather than a fabricated read.
+        usable, why = self._chain_is_usable(calls, puts, current_price)
+        if not usable:
+            result.error = f"Options chain unusable ({why}); yfinance data unreliable — treat as N/A"
+            return
 
         # Put/Call OI and Volume — None (not 0) when the column is absent, so a
         # consumer can tell "no OI data" from "genuinely zero open interest".
@@ -144,17 +146,29 @@ class OptionsAnalyzer:
 
     # Minimum evidence a chain must show to be trusted at all. yfinance garbage
     # trips at least one of these; a real chain clears all three.
-    _MIN_REAL_CONTRACTS = 4       # rows with a plausible IV AND some OI/volume
+    _MIN_REAL_CONTRACTS = 4       # rows with a plausible IV AND a live two-sided quote
     _IV_FLOOR = 0.01              # 1% — below this is a placeholder, not a real quote
-    _IV_CEIL = 5.0                # 500% — above this is nonsense for a listed name
+    _IV_CEIL = 3.0                # 300% — above this is nonsense for a listed equity name
+    _ATM_BAND = 0.15              # near-the-money = strike within ±15% of spot. Deep
+                                  # ITM/OTM contracts that happen to carry a stale
+                                  # two-sided quote are NOT a valid ATM IV read.
 
-    def _chain_is_usable(self, calls: pd.DataFrame, puts: pd.DataFrame) -> tuple[bool, str]:
-        """Reject structurally-present-but-garbage yfinance chains.
+    def _chain_is_usable(self, calls: pd.DataFrame, puts: pd.DataFrame,
+                         price: Optional[float] = None) -> tuple[bool, str]:
+        """Reject structurally-present-but-garbage OR stale yfinance chains.
 
         Returns (usable, reason_if_not). A chain is usable only if it has at least
         _MIN_REAL_CONTRACTS rows carrying a plausible IV (within [_IV_FLOOR,_IV_CEIL])
-        together with some liquidity evidence (openInterest>0 OR volume>0). This is
-        what separates 'we have a real market' from 'yfinance returned filler'."""
+        together with LIVE liquidity evidence.
+
+        Liquidity test note (DATA-1 hardening): 'volume>0' alone is NOT sufficient —
+        when the market is closed/pre-open, yfinance returns a stale snapshot where
+        bid=ask=0 (no live quotes) but the prior session's volume is carried over,
+        and impliedVolatility is filled with placeholders (1e-5, 0.03126, 0.125...).
+        That stale-but-populated chain slipped the old volume-based test and produced
+        a confident sub-1% ATM IV built on dead quotes. Real liquidity = a live
+        two-sided quote (bid>0 AND ask>0) OR genuine resting open interest (oi>0);
+        stale carried-over volume is deliberately excluded."""
         try:
             both = pd.concat([calls, puts], ignore_index=True)
         except Exception:
@@ -165,26 +179,50 @@ class OptionsAnalyzer:
         iv = pd.to_numeric(both["impliedVolatility"], errors="coerce")
         plausible_iv = iv.between(self._IV_FLOOR, self._IV_CEIL)
 
-        oi = pd.to_numeric(both["openInterest"], errors="coerce").fillna(0) if "openInterest" in both.columns else 0
-        vol = pd.to_numeric(both["volume"], errors="coerce").fillna(0) if "volume" in both.columns else 0
-        has_liquidity = (oi > 0) | (vol > 0)
+        bid = pd.to_numeric(both["bid"], errors="coerce").fillna(0) if "bid" in both.columns else pd.Series(0, index=both.index)
+        ask = pd.to_numeric(both["ask"], errors="coerce").fillna(0) if "ask" in both.columns else pd.Series(0, index=both.index)
+        # LIVE two-sided quote only. Open interest is deliberately NOT a fallback:
+        # OI persists from the prior session, so 'oi>0 with bid=ask=0' is precisely
+        # the closed-market stale state we must reject. A genuinely live option —
+        # even a thin small-cap mid-session — carries bid>0 AND ask>0. If nothing
+        # is two-sided, the market is closed/pre-open and any IV read is stale.
+        has_live_quote = (bid > 0) & (ask > 0)
 
-        real_rows = int((plausible_iv & has_liquidity).sum())
+        # NEAR-THE-MONEY requirement: an ATM IV read needs live quotes actually near
+        # spot. When the market's closed, the only lingering two-sided quotes are
+        # often deep ITM/OTM (e.g. TSLA strikes 44% above spot with 450% "IV").
+        # Require the trusted rows to sit within ±_ATM_BAND of spot.
+        near_money = pd.Series(True, index=both.index)
+        if price and "strike" in both.columns:
+            strike = pd.to_numeric(both["strike"], errors="coerce")
+            near_money = (strike.sub(price).abs() / price) <= self._ATM_BAND
+
+        real_rows = int((plausible_iv & has_live_quote & near_money).sum())
         if real_rows < self._MIN_REAL_CONTRACTS:
-            return False, (f"only {real_rows} contracts with plausible IV + liquidity "
-                           f"(need {self._MIN_REAL_CONTRACTS})")
+            return False, (f"only {real_rows} near-the-money contracts with plausible IV + a live "
+                           f"two-sided quote (need {self._MIN_REAL_CONTRACTS}); chain stale/closed — treat as N/A")
         return True, ""
 
     def _compute_atm_iv(self, calls: pd.DataFrame, puts: pd.DataFrame, price: float) -> Optional[float]:
         all_options = pd.concat([calls, puts], ignore_index=True)
         if "impliedVolatility" not in all_options.columns or "strike" not in all_options.columns:
             return None
-        all_options = all_options.dropna(subset=["impliedVolatility", "strike"])
-        all_options = all_options[all_options["impliedVolatility"] > 0]
-        if all_options.empty:
+        all_options = all_options.dropna(subset=["impliedVolatility", "strike"]).copy()
+        # Trust the SAME rows the usability gate trusts: a plausible IV AND a live
+        # two-sided quote. Filtering only 'IV>0' let yfinance placeholders (1e-5,
+        # 0.03126, 0.125) dominate the ATM average and produce sub-1% "IV". Averaging
+        # only live-quoted, plausible-IV strikes keeps the number honest.
+        iv = pd.to_numeric(all_options["impliedVolatility"], errors="coerce")
+        bid = pd.to_numeric(all_options["bid"], errors="coerce").fillna(0) if "bid" in all_options.columns else 0
+        ask = pd.to_numeric(all_options["ask"], errors="coerce").fillna(0) if "ask" in all_options.columns else 0
+        strike = pd.to_numeric(all_options["strike"], errors="coerce")
+        near_money = (strike.sub(price).abs() / price) <= self._ATM_BAND
+        trusted = all_options[iv.between(self._IV_FLOOR, self._IV_CEIL) & (bid > 0) & (ask > 0) & near_money]
+        if trusted.empty:
             return None
-        all_options["dist"] = abs(all_options["strike"] - price)
-        near = all_options.nsmallest(6, "dist")
+        trusted = trusted.copy()
+        trusted["dist"] = abs(trusted["strike"] - price)
+        near = trusted.nsmallest(6, "dist")
         weights = 1 / (near["dist"] + 0.01)
         return round(float((near["impliedVolatility"] * weights).sum() / weights.sum()), 4)
 
