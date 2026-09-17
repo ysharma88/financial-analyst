@@ -117,12 +117,23 @@ class ReasoningEngine:
                 f"Sector: {sector_result.current_sector}", align))
 
         # ---- Sentiment (news) ----------------------------------------------
-        if news_result is not None:
+        # HIGH-1 guard: only fire the Sentiment pillar when there is ACTUAL scored
+        # news. NewsSentimentResult defaults to overall_sentiment=0.0 /
+        # sentiment_label="Neutral" (dataclass defaults) when the feed returns
+        # nothing — "No recent news available." That fabricated neutral is
+        # indistinguishable from a genuine neutral read and, left unguarded, would
+        # inject a 0.0-weighted Neutral pillar into every verdict, diluting the
+        # composite with a signal built on no evidence. The composite renormalizes
+        # by the weights of pillars that actually appended a step (wsum below), so
+        # skipping the append cleanly drops Sentiment from the denominator rather
+        # than scoring absent news as neutral. Require ≥1 real article.
+        news_articles = getattr(news_result, "articles", None) or []
+        if news_result is not None and news_articles:
             ns = getattr(news_result, "overall_sentiment", 0.0) or 0.0
             steps.append(ReasoningStep(
                 "Sentiment", _signal(ns), ns,
                 f"News sentiment: {getattr(news_result, 'sentiment_label', 'Neutral')}",
-                f"{len(getattr(news_result, 'articles', []) or [])} articles"))
+                f"{len(news_articles)} articles"))
 
         # ---- Governance (risk subtracts) -----------------------------------
         if governance is not None:
