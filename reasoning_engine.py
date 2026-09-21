@@ -126,14 +126,29 @@ class ReasoningEngine:
         # composite with a signal built on no evidence. The composite renormalizes
         # by the weights of pillars that actually appended a step (wsum below), so
         # skipping the append cleanly drops Sentiment from the denominator rather
-        # than scoring absent news as neutral. Require ≥1 real article.
-        news_articles = getattr(news_result, "articles", None) or []
-        if news_result is not None and news_articles:
+        # than scoring absent news as neutral.
+        #
+        # ON-SUBJECT guard (tightening): requiring merely ≥1 *article* isn't
+        # enough — yfinance routinely returns 10 sector-roundup headlines that
+        # only mention the ticker in passing. news_sentiment down-weights those by
+        # relevance (<0.5 excluded from the bull/bear/neutral tally) but the
+        # recency-only fallback (weights = recency when sum(rel-weighted)<=0) still
+        # produces a NON-ZERO overall_sentiment from pure noise — e.g. AMD/GOOGL
+        # scoring "+0.5 Bullish" off "0 of 10 on-subject." That fired the pillar on
+        # evidence that is, by the analyzer's own relevance judgement, not about the
+        # company. Gate on the on-subject count (bullish+bearish+neutral, i.e.
+        # articles with relevance>=0.5) instead of the raw article count: if zero
+        # headlines are genuinely on-subject, drop Sentiment exactly like empty news.
+        on_subject = (getattr(news_result, "bullish_count", 0)
+                      + getattr(news_result, "bearish_count", 0)
+                      + getattr(news_result, "neutral_count", 0)) if news_result is not None else 0
+        if news_result is not None and on_subject >= 1:
             ns = getattr(news_result, "overall_sentiment", 0.0) or 0.0
+            total = len(getattr(news_result, "articles", None) or [])
             steps.append(ReasoningStep(
                 "Sentiment", _signal(ns), ns,
                 f"News sentiment: {getattr(news_result, 'sentiment_label', 'Neutral')}",
-                f"{len(news_articles)} articles"))
+                f"{on_subject} of {total} articles on-subject"))
 
         # ---- Governance (risk subtracts) -----------------------------------
         if governance is not None:
