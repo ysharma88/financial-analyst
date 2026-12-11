@@ -46,6 +46,12 @@ class TechnicalResult:
     components: dict = field(default_factory=dict)
     detail: str = ""
 
+    @property
+    def category_scores(self) -> dict:
+        """Component scores under display names, read by the compare-tab radar in app.py."""
+        names = {"trend": "Trend", "momentum": "Momentum", "location": "Price Location"}
+        return {names.get(k, k): v for k, v in self.components.items() if v is not None}
+
 
 class TechnicalAnalyzer:
 
