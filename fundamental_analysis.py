@@ -43,6 +43,39 @@ class FundamentalResult:
     metrics: dict = field(default_factory=dict)      # raw metrics echoed for UI
     flags: list = field(default_factory=list)        # notable positives/negatives
 
+    @property
+    def category_scores(self) -> dict:
+        """Pillar scores under display names, read by the compare-tab radar in app.py."""
+        names = {"valuation": "Valuation", "profitability": "Profitability", "growth": "Growth",
+                 "health": "Financial Health", "returns": "Capital Returns"}
+        return {names.get(k, k): v for k, v in self.components.items() if v is not None}
+
+
+def _fcf_yield_score(y: float) -> float:
+    """FCF / market cap, banded (July's financial-health bands)."""
+    if y > 0.08:
+        return 0.7
+    if y > 0.04:
+        return 0.3
+    if y > 0.01:
+        return 0.0
+    if y > 0:
+        return -0.2
+    return -0.6
+
+
+def _spread_score(pp: float) -> float:
+    """ROIC minus WACC in percentage points, banded (July's capital-efficiency bands)."""
+    if pp > 15:
+        return 0.9
+    if pp > 5:
+        return 0.5
+    if pp > 0:
+        return 0.1
+    if pp > -5:
+        return -0.4
+    return -0.8
+
 
 class FundamentalAnalyzer:
     """Weighted five-pillar fundamental score. Sector-aware thresholds are kept
@@ -131,12 +164,18 @@ class FundamentalAnalyzer:
         qr = d.get("quick_ratio")
         if qr is not None:
             health_parts.append(_lin(qr, 0.5, 1.8))
+        # FCF yield (FCF / market cap) when market cap is known; otherwise the sign.
         fcf = d.get("free_cashflow")
-        if fcf is not None:
+        mc = d.get("market_cap")
+        fcf_yield = (fcf / mc) if (fcf is not None and mc and mc > 0) else None
+        if fcf_yield is not None:
+            health_parts.append(_fcf_yield_score(fcf_yield))
+        elif fcf is not None:
             health_parts.append(0.5 if fcf > 0 else -0.7)
         comp["health"] = _avg(health_parts)
         detail["health"] = (f"D/E {de:.0f}" if de is not None else "leverage n/a") + \
-            (f", current ratio {cr:.2f}" if cr is not None else "")
+            (f", current ratio {cr:.2f}" if cr is not None else "") + \
+            (f", FCF yield {fcf_yield*100:.1f}%" if fcf_yield is not None else "")
         if fcf is not None and fcf < 0:
             flags.append("negative free cash flow")
 
@@ -151,8 +190,15 @@ class FundamentalAnalyzer:
         dy = d.get("dividend_yield")
         if dy:
             ret_parts.append(_clamp(_lin(dy, 0.0, 0.05) * 0.5 + 0.1))
+        # ROIC - WACC spread: the value-creation test that ROIC alone cannot make.
+        wacc = d.get("wacc")
+        spread_pp = None
+        if roic is not None and wacc is not None:
+            spread_pp = (roic - wacc) * 100
+            ret_parts.append(_spread_score(spread_pp))
         comp["returns"] = _avg(ret_parts)
-        detail["returns"] = (f"ROIC {roic*100:.1f}%" if roic is not None else "ROIC n/a")
+        detail["returns"] = (f"ROIC {roic*100:.1f}%" if roic is not None else "ROIC n/a") + \
+            (f", ROIC-WACC {spread_pp:+.1f}pp" if spread_pp is not None else "")
 
         # ---- Weighted blend --------------------------------------------------
         num = 0.0
