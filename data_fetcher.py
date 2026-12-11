@@ -36,6 +36,88 @@ def _retry(func, *args, **kwargs):
                 raise
 
 
+def _dividend_yield_fraction(info: dict):
+    """Dividend yield as a fraction (0.0031 == 0.31%).
+
+    yfinance >= 0.2.5x reports info['dividendYield'] in PERCENT (AAPL 0.31 == 0.31%)
+    while trailingAnnualDividendYield is a fraction. Use a fraction-form reference to
+    pick the right reading; otherwise assume the current percent form. The reference
+    is dividendRate / price (both quote currency) when present; the trailing yield is
+    only a fallback because ADRs divide a filing-currency rate by a USD price
+    (SK hynix: 3,750 KRW / $165 = 25.8), so a trailing yield >= 100% is ignored.
+    """
+    def num(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    dy = info.get("dividendYield")
+    trailing = info.get("trailingAnnualDividendYield")
+    if not num(trailing) or not 0 <= trailing < 1:
+        trailing = None
+    if not num(dy):
+        return trailing
+    if dy <= 0:
+        return 0.0
+    rate, px = info.get("dividendRate"), info.get("currentPrice") or info.get("regularMarketPrice")
+    ref = rate / px if num(rate) and num(px) and rate > 0 and px > 0 else trailing
+    if ref:
+        as_pct, as_frac = dy / 100, dy
+        return as_pct if abs(math.log(as_pct / ref)) <= abs(math.log(as_frac / ref)) else as_frac
+    return dy / 100
+
+
+# quote currencies that are sub-units of a filing currency (LSE pence etc.) —
+# Yahoo's own ratios already handle these, so they are not treated as a mismatch.
+_SUBUNIT_CCY = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+
+# statement-derived fields reported in financialCurrency, not the quote currency
+_FILING_CCY_FIELDS = ("total_debt", "total_cash", "free_cashflow", "operating_cashflow")
+# ratios yfinance builds by mixing a quote-currency market cap with filing-currency figures
+_MIXED_RATIO_FIELDS = ("ps_ratio", "ev_ebitda", "ev_revenue", "enterprise_value",
+                       "pb_ratio", "book_value", "revenue_per_share")
+
+
+def _currency_mismatch(info: dict) -> bool:
+    quote, fin = info.get("currency"), info.get("financialCurrency")
+    return bool(quote and fin and _SUBUNIT_CCY.get(quote, quote) != fin)
+
+
+def _normalise_currency(d: dict, info: dict, fx) -> dict:
+    """Put statement figures and valuation ratios into the QUOTE currency.
+
+    ADRs (TSM/TWD, SKHY/KRW, BABA/CNY, ONON/CHF): yfinance gives marketCap and price
+    in USD but revenue, EBITDA, cash, debt and cash flows in the filing currency, and
+    its own P/S, EV and EV/EBITDA mix the two (TSM P/S 0.43 vs ~14 true).
+    `fx` = quote-currency units per 1 filing-currency unit. If fx is unknown the mixed
+    fields are blanked (honest N/A) rather than reported wrong.
+    """
+    d["currency"] = info.get("currency")
+    d["financial_currency"] = info.get("financialCurrency")
+    if not _currency_mismatch(info):
+        d["fx_to_quote"] = 1.0
+        return d
+    d["fx_to_quote"] = fx
+    if not fx:
+        for k in _FILING_CCY_FIELDS + _MIXED_RATIO_FIELDS:
+            d[k] = None
+        return d
+
+    for k in _FILING_CCY_FIELDS:
+        if isinstance(d.get(k), (int, float)):
+            d[k] = d[k] * fx
+    rev, ebitda = info.get("totalRevenue"), info.get("ebitda")
+    rev_q = rev * fx if isinstance(rev, (int, float)) and rev > 0 else None
+    ebitda_q = ebitda * fx if isinstance(ebitda, (int, float)) else None
+    mcap = d.get("market_cap")
+    ev = (mcap + (d.get("total_debt") or 0) - (d.get("total_cash") or 0)) if mcap else None
+    d["enterprise_value"] = ev
+    d["ps_ratio"] = mcap / rev_q if mcap and rev_q else None
+    d["ev_revenue"] = ev / rev_q if ev is not None and rev_q else None
+    d["ev_ebitda"] = ev / ebitda_q if ev is not None and ebitda_q and ebitda_q > 0 else None
+    # per-share book/revenue: currency and per-ADR basis vary by listing — not reliable
+    d["pb_ratio"] = d["book_value"] = d["revenue_per_share"] = None
+    return d
+
+
 class StockDataFetcher:
     """Fetches and caches stock data from Yahoo Finance."""
 
@@ -99,12 +181,12 @@ class StockDataFetcher:
             _cache.set(self.ticker, cache_key, result)
             return result
 
-        # ---- Fallback provider (Stooq) when yfinance returns nothing ----
+        # ---- Fallback provider (Tiingo, needs TIINGO_API_KEY) when yfinance returns nothing ----
         # A single-source outage / rate-limit should not zero out every
         # downstream score. Try an independent provider before giving up.
         fallback = self._fallback_history(period, interval)
         if fallback is not None and len(fallback) > 0:
-            logger.warning("yfinance empty for %s; using Stooq fallback (%d rows).",
+            logger.warning("yfinance empty for %s; using Tiingo fallback (%d rows).",
                            self.ticker, len(fallback))
             self._history_cache[memo_key] = fallback
             _cache.set(self.ticker, cache_key, fallback)
@@ -158,10 +240,41 @@ class StockDataFetcher:
     def get_market_cap(self) -> float:
         return self.info.get("marketCap", 0)
 
-    def get_fundamental_data(self) -> dict:
-        """Extract all fundamental metrics from stock info."""
+    def _fx_to_quote(self):
+        """Quote-currency units per 1 filing-currency unit (1.0 when they match).
+        None if the currencies differ and no FX rate could be fetched."""
+        if hasattr(self, "_fx_memo"):
+            return self._fx_memo
         i = self.info
-        return {
+        rate = 1.0
+        if _currency_mismatch(i):
+            fin, quote = i.get("financialCurrency"), i.get("currency")
+            rate = None
+            if quote not in _SUBUNIT_CCY:
+                pair = f"{fin}{quote}=X"
+                rate = _cache.get(pair, "fx_rate")
+                if not rate:
+                    try:
+                        h = _retry(lambda: yf.Ticker(pair).history(period="5d"))
+                        if h is not None and len(h) > 0:
+                            v = float(h["Close"].dropna().iloc[-1])
+                            rate = v if v > 0 else None
+                    except Exception as e:
+                        logger.warning("FX %s fetch failed for %s: %s", pair, self.ticker, e)
+                    if rate:
+                        _cache.set(pair, "fx_rate", rate)
+            if not rate:
+                logger.warning("%s: %s financials vs %s quote and no FX rate — "
+                               "currency-mixed ratios set to N/A", self.ticker, fin, quote)
+        self._fx_memo = rate
+        return rate
+
+    def get_fundamental_data(self) -> dict:
+        """Extract all fundamental metrics from stock info.
+        Statement figures and valuation ratios are returned in the QUOTE currency
+        (see _normalise_currency); dividend_yield is a fraction."""
+        i = self.info
+        d = {
             "price": self.get_current_price(),
             "market_cap": i.get("marketCap", None),
             "enterprise_value": i.get("enterpriseValue", None),
@@ -192,7 +305,7 @@ class StockDataFetcher:
             "free_cashflow": i.get("freeCashflow", None),
             "operating_cashflow": i.get("operatingCashflow", None),
 
-            "dividend_yield": i.get("dividendYield", None),
+            "dividend_yield": _dividend_yield_fraction(i),
             "payout_ratio": i.get("payoutRatio", None),
             "five_year_avg_dividend_yield": i.get("fiveYearAvgDividendYield", None),
 
@@ -219,6 +332,7 @@ class StockDataFetcher:
             "two_hundred_day_avg": i.get("twoHundredDayAverage", None),
             "avg_volume": i.get("averageVolume", None),
         }
+        return _normalise_currency(d, i, self._fx_to_quote())
 
     def _compute_roic(self):
         """ROIC = NOPAT / Invested Capital.

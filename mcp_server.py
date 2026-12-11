@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hmac
 import json
 import logging
 import math
@@ -86,6 +87,9 @@ import backtest as _backtest
 import recommendations_store as _reco_store
 import position_manager as _pos_mgr
 import regime_module as _regime
+import ibkr_sync as _ibkr
+import trade_plan as _plan
+_account_equity = _ibkr.account_equity  # NetLiq from the last IBKR read, else 100k
 import reading_feeds as _reading
 _inbox = _optional_import("inbox_finance")
 import market_data as _mdata
@@ -132,7 +136,17 @@ def _to_json(obj: Any, indent: int = 2) -> str:
             pass
         return str(o)
 
-    return json.dumps(obj, default=_default, indent=indent)
+    # json.dumps rejects non-primitive dict keys (e.g. tuple keys from a
+    # MultiIndex Series.to_dict()); stringify them before and after _default.
+    def _keys(o: Any) -> Any:
+        if isinstance(o, dict):
+            return {(k if isinstance(k, (str, int, float, bool)) or k is None else str(k)): _keys(v)
+                    for k, v in o.items()}
+        if isinstance(o, (list, tuple)):
+            return [_keys(v) for v in o]
+        return o
+
+    return json.dumps(_keys(obj), default=lambda o: _keys(_default(o)), indent=indent)
 
 
 def _text(data: Any) -> list[types.TextContent]:
@@ -141,6 +155,13 @@ def _text(data: Any) -> list[types.TextContent]:
 
 def _err(msg: str) -> list[types.TextContent]:
     return [types.TextContent(type="text", text=json.dumps({"error": msg}))]
+
+
+def _rates_rising(macro_result) -> bool:
+    """Same rule as app.py: 10y yield up over 3 months. MacroResult has no
+    `rates_rising` attribute, so reading one always gave False here."""
+    yc = getattr(macro_result, "yield_curve", None) or {}
+    return (yc.get("10y_change_3m") or 0) > 0
 
 
 def _freshness_meta(ticker: str) -> dict:
@@ -235,8 +256,7 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "account_size": {
                         "type": "number",
-                        "description": "Portfolio / account size in USD for position sizing calculations. Default 100000.",
-                        "default": 100000
+                        "description": "Portfolio / account size in USD for position sizing calculations. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000.",
                     },
                     "risk_pct": {
                         "type": "number",
@@ -375,8 +395,7 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "account_size": {
                         "type": "number",
-                        "description": "Total account / portfolio size in USD. Default 100000.",
-                        "default": 100000
+                        "description": "Total account / portfolio size in USD. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000.",
                     },
                     "risk_pct": {
                         "type": "number",
@@ -785,8 +804,7 @@ async def list_tools() -> list[types.Tool]:
                     },
                     "account_size": {
                         "type": "number",
-                        "description": "Account size in USD for position sizing in the action plan. Default 100000.",
-                        "default": 100000
+                        "description": "Account size in USD for position sizing in the action plan. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000.",
                     }
                 },
                 "required": ["ticker"]
@@ -1065,8 +1083,7 @@ async def list_tools() -> list[types.Tool]:
                     "ticker": {"type": "string", "description": "Stock ticker symbol."},
                     "account_size": {
                         "type": "number",
-                        "description": "Total portfolio size in USD. Default 100000.",
-                        "default": 100000
+                        "description": "Total portfolio size in USD. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000.",
                     },
                     "target_beta": {
                         "type": "number",
@@ -1204,7 +1221,7 @@ async def list_tools() -> list[types.Tool]:
                     "max_hold_days": {"type": "integer", "description": "Maximum holding period in days before time-stop triggers. Default 365.", "default": 365},
                     "entry_score": {"type": "number", "description": "Composite score at time of entry (0-1). Used for 'Would I Buy Today?' comparison."},
                     "current_stop": {"type": "number", "description": "Current stop-loss price if already set (stop only ratchets up)."},
-                    "account_size": {"type": "number", "description": "Portfolio size in USD. Default 100000.", "default": 100000},
+                    "account_size": {"type": "number", "description": "Portfolio size in USD. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000."},
                 },
                 "required": ["ticker", "entry_price", "entry_date"]
             }
@@ -1243,7 +1260,7 @@ async def list_tools() -> list[types.Tool]:
                             "required": ["ticker", "entry_price", "entry_date"]
                         }
                     },
-                    "account_size": {"type": "number", "description": "Portfolio size in USD. Default 100000.", "default": 100000},
+                    "account_size": {"type": "number", "description": "Portfolio size in USD. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000."},
                 },
                 "required": ["positions"]
             }
@@ -1379,9 +1396,13 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="sync_ibkr_positions",
             description=(
-                "Connect to IBKR TWS/Gateway and sync all equity positions to the "
-                "local positions database. Updates entry prices (avg cost) and quantities "
-                "from IBKR as source of truth. Requires TWS running with API enabled."
+                "READ-ONLY connect to IBKR TWS/Gateway (readonly=True; never places, "
+                "modifies or cancels orders). Reads positions, NetLiq and open orders, "
+                "saves the snapshot (portfolio/ibkr_snapshot.json), upserts the local "
+                "positions table (avg cost + quantity; closes what's gone) and writes "
+                "broker cost onto the regime triggers. NetLiq becomes the default "
+                "account_size for sizing. Requires TWS running with the API enabled "
+                "(env IBKR_HOST / IBKR_PORT, default 127.0.0.1:7497)."
             ),
             inputSchema={
                 "type": "object",
@@ -1423,10 +1444,10 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="evaluate_thesis_break",
             description=(
-                "Apply the formal 2-of-N thesis-break test: a name exits the book "
-                "(regardless of price) only when 2+ conditions are met — fundamental "
-                "score negative 2+ runs, Altman distress AND Piotroski<=3, catalyst "
-                "invalidated, or price below hard stop. Converts a weak HOLD into a "
+                "Exit test. A price at or below the hard stop exits on its own (a stop "
+                "is a stop — Minervini p43). Otherwise the 2-of-N thesis-break test on "
+                "fundamentals: exit when 2+ of — fundamental score negative 2+ runs, "
+                "Altman distress AND Piotroski<=3, catalyst invalidated. Converts a weak HOLD into a "
                 "disciplined EXIT/HOLD verdict. Pair with get_quality_scores to source "
                 "the Altman/Piotroski inputs (e.g. BABA: Altman 1.59, Piotroski 3)."
             ),
@@ -1493,12 +1514,37 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="get_regime_rules",
             description=(
-                "Return the disciplined-regime constitution: the 7 discipline rules, "
+                "Return the disciplined-regime constitution: the discipline rules "
+                "(Minervini's risk rules since 2026-10-29), "
                 "the position-bucket map (core compounder / high-conviction cyclical / "
                 "turnaround / watch-trim / tracker), and the thesis-break definition. "
                 "The rules that bind every action. Read this before acting on any signal."
             ),
             inputSchema={"type": "object", "properties": {}, "required": []}
+        ),
+
+        # ── 40a. BOOK RULES CHECK ────────────────────────────────────────────
+        types.Tool(
+            name="book_rules_check",
+            description=(
+                "Every IBKR holding against Minervini's risk rules (Think & Trade Like "
+                "a Champion; adopted 2026-10-29). Per position: weight, cushion vs cost, "
+                "plan stop (existing stop if <=10% below cost, else max(cost-2xATR, "
+                "cost x 0.90); breakeven once up 3x the risk), loss at the stop as % of "
+                "NetLiq (cap 2.5%), next earnings, broker stop orders vs the plan. Flags "
+                "by level — act: STOP_HIT, RISK_CAP, EARNINGS_NO_CUSHION (5%+ position "
+                "within 7d of a report with <10% cushion), STOP_QTY_EXCEEDS_HOLDING; "
+                "plan: STOP_OUTSIDE_LIMIT, NO_PLAN, NO_BROKER_STOP, BROKER_STOP_LOOSER; "
+                "size: WIDE_SWING; info. Worst first. Decision support only — reads the "
+                "broker, never trades."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "refresh": {"type": "boolean", "description": "Take a fresh read-only IBKR snapshot first (needs TWS). Default false: use the last saved snapshot.", "default": False},
+                },
+                "required": []
+            }
         ),
 
         # ── 40b. ENTRY SCAN — ADD TO BOOK ────────────────────────────────────
@@ -1760,8 +1806,7 @@ async def list_tools() -> list[types.Tool]:
                 "properties": {
                     "ticker": {"type": "string", "description": "Stock ticker, e.g. NVDA."},
                     "account_size": {"type": "number",
-                                     "description": "Portfolio size for sizing context. Default 100000.",
-                                     "default": 100000},
+                                     "description": "Portfolio size for sizing context. Default: NetLiq from the last IBKR read (ibkr_sync), else 100000."},
                     "use_ai": {"type": "boolean",
                                "description": "Use the configured LLM for narrative (default "
                                               "true). False forces the deterministic template.",
@@ -2093,7 +2138,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
         profile = RiskManager().analyze(
             df=hist,
             entry_price=entry,
-            account_size=float(args.get("account_size", 100_000)),
+            account_size=float(args.get("account_size") or _account_equity()),
             risk_pct=float(args.get("risk_pct", 1.0)),
             target_prices=targets or None,
         )
@@ -2110,7 +2155,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
     elif name == "get_sector_analysis":
         macro = MacroAnalyzer().analyze()
         cycle_phase = macro.cycle.phase if macro.cycle else "Unknown"
-        rates_rising = macro.rates_rising if hasattr(macro, "rates_rising") else False
+        rates_rising = _rates_rising(macro)
         sa = SectorAnalyzer()
         sector_result = sa.analyze(cycle_phase=cycle_phase, rates_rising=rates_rising)
         out: dict[str, Any] = {"sector_scores": sector_result}
@@ -2341,7 +2386,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
             ticker=ticker,
             history=hist,
             info=f.info,
-            account_size=float(args.get("account_size", 100_000)),
+            account_size=float(args.get("account_size") or _account_equity()),
             target_beta=float(args.get("target_beta", 1.0)),
         )
         return _text(result)
@@ -2364,7 +2409,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
 
     elif name == "synthesize_investment_thesis":
         ticker = args["ticker"]
-        account_size = float(args.get("account_size", 100_000))
+        account_size = float(args.get("account_size") or _account_equity())
         f = _fetcher(ticker)
 
         # Gather all data
@@ -2388,13 +2433,15 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
         )
         macro_result = MacroAnalyzer().analyze()
         cycle_phase = macro_result.cycle.phase if macro_result.cycle else "Unknown"
-        rates_rising = getattr(macro_result, "rates_rising", False)
+        rates_rising = _rates_rising(macro_result)
         sector_result = SectorAnalyzer().analyze(cycle_phase=cycle_phase, rates_rising=rates_rising)
+        # per-stock enrichment, as app.py does — without it the Sector pillar never fired here
+        sector_result = SectorAnalyzer().score_stock_sector(sector_result, sector)
         news_result = NewsSentimentAnalyzer().analyze(
             ticker=ticker, company_name=f.get_company_name() or ticker
         )
-        hist_3yr = f.get_history(period="3y")
-        risk_profile = RiskManager().analyze(df=hist, entry_price=price, account_size=account_size, df_3yr=hist_3yr)
+        # RiskManager.analyze has no df_3yr parameter — passing it raised TypeError
+        risk_profile = RiskManager().analyze(df=hist, entry_price=price, account_size=account_size)
         sr_levels = tech_result.support_resistance or []
         options = OptionsAnalyzer().analyze(ticker=ticker, history=hist)
         inst_risk = _inst_risk.analyze(ticker=ticker, price=price, info=f.info, income_stmt=f.get_income_statement())
@@ -2420,7 +2467,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
 
     elif name == "analyze_stock":
         ticker = args["ticker"]
-        account_size = float(args.get("account_size", 100_000))
+        account_size = float(args.get("account_size") or _account_equity())
         risk_pct = float(args.get("risk_pct", 1.0))
         force_live = bool(args.get("force_live", False))
         f = _fetcher(ticker, force_live=force_live)
@@ -2445,8 +2492,9 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
         )
         macro_result = MacroAnalyzer().analyze()
         cycle_phase = macro_result.cycle.phase if macro_result.cycle else "Unknown"
-        rates_rising = getattr(macro_result, "rates_rising", False)
+        rates_rising = _rates_rising(macro_result)
         sector_result = SectorAnalyzer().analyze(cycle_phase=cycle_phase, rates_rising=rates_rising)
+        sector_result = SectorAnalyzer().score_stock_sector(sector_result, sector)
         news_result = NewsSentimentAnalyzer().analyze(
             ticker=ticker, company_name=f.get_company_name() or ticker
         )
@@ -2508,7 +2556,8 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
             "peer_comparisons": dataclasses.asdict(peers),
             "options": dataclasses.asdict(options),
             "institutional_risk": dataclasses.asdict(inst_risk),
-            "alternative_data": dataclasses.asdict(alt_data),
+            "alternative_data": ({**alt_data, "result": dataclasses.asdict(alt_data["result"])}
+                                 if isinstance(alt_data, dict) else dataclasses.asdict(alt_data)),
             "support_resistance": [dataclasses.asdict(l) for l in sr_levels],
             "_freshness": _freshness_meta(ticker),
         }
@@ -2563,7 +2612,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
             max_hold_days=int(args.get("max_hold_days", 365)),
             entry_score=float(args["entry_score"]) if args.get("entry_score") else None,
             current_stop=float(args["current_stop"]) if args.get("current_stop") else None,
-            account_size=float(args.get("account_size", 100_000)),
+            account_size=float(args.get("account_size") or _account_equity()),
         )
         return _text(result)
 
@@ -2571,7 +2620,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
 
     elif name == "portfolio_exit_scan":
         positions = args["positions"]
-        account_size = float(args.get("account_size", 100_000))
+        account_size = float(args.get("account_size") or _account_equity())
         results = _pos_mgr.portfolio_scan(positions, account_size=account_size)
         signal_order = {"SELL_NOW": 0, "TIGHTEN_STOP": 1, "HOLD": 2, "ADD_ON_STRENGTH": 3}
         results.sort(key=lambda r: signal_order.get(r.get("signal", "HOLD"), 9))
@@ -2662,12 +2711,23 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
     # ─────────────────────────────────────────────────────────────────────────
 
     elif name == "sync_ibkr_positions":
-        from scripts.sync_ibkr_positions import sync_positions
         try:
-            count = sync_positions(dry_run=bool(args.get("dry_run", False)))
-            return _text({"synced": count, "status": "ok"})
-        except ConnectionRefusedError:
-            return _text({"error": "Cannot connect to TWS/Gateway. Ensure it's running."})
+            return _text(_ibkr.sync_from_broker(dry_run=bool(args.get("dry_run", False))))
+        except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+            return _text({"error": f"Cannot connect to TWS/Gateway ({type(e).__name__}). "
+                                   "Ensure it's running with the API enabled."})
+
+    elif name == "book_rules_check":
+        refresh = None
+        if args.get("refresh"):
+            try:
+                refresh = _ibkr.sync_from_broker()
+            except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+                refresh = {"error": f"IBKR refresh failed ({type(e).__name__}); using the last snapshot"}
+        res = _plan.check_book()
+        if refresh is not None:
+            res["refresh"] = refresh
+        return _text(res)
 
     # ══ PHASE 2 — DISCIPLINED REGIME MODULE ══════════════════════════════════
 
@@ -2786,7 +2846,7 @@ def _dispatch_sync(name: str, args: dict) -> list[types.TextContent]:
     elif name == "generate_intelligence_note":
         return _text(_intel.generate_note(
             ticker=args["ticker"],
-            account_size=float(args.get("account_size", 100_000)),
+            account_size=float(args.get("account_size") or _account_equity()),
             use_ai=bool(args.get("use_ai", True)),
         ))
 
@@ -2850,11 +2910,53 @@ async def _run_stdio():
         await server.run(r, w, server.create_initialization_options())
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+class _BearerAuth:
+    """ASGI wrapper that rejects HTTP requests without the shared bearer token.
+
+    Covers both /sse and /messages/ because it wraps the whole app. Non-HTTP
+    scopes (lifespan) pass through untouched.
+    """
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self._token = token.encode("utf-8")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        auth = headers.get(b"authorization", b"").decode("latin-1").strip()
+        scheme, _, supplied = auth.partition(" ")
+        ok = (scheme.lower() == "bearer"
+              and hmac.compare_digest(supplied.strip().encode("utf-8"), self._token))
+        if not ok:
+            body = b'{"error": "unauthorized"}'
+            await send({"type": "http.response.start", "status": 401,
+                        "headers": [(b"content-type", b"application/json"),
+                                    (b"www-authenticate", b"Bearer"),
+                                    (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
 async def _run_sse(port: int, host: str = "127.0.0.1"):
     from mcp.server.sse import SseServerTransport
     from starlette.applications import Starlette
     from starlette.routing import Mount, Route
     import uvicorn
+
+    # Fail closed: a network-reachable SSE endpoint must require a bearer token.
+    token = (os.getenv("MCP_SSE_TOKEN") or "").strip()
+    if not token and host not in _LOOPBACK_HOSTS:
+        raise SystemExit(
+            f"Refusing to serve SSE on non-loopback host {host!r} without MCP_SSE_TOKEN set. "
+            "Set MCP_SSE_TOKEN or bind to 127.0.0.1."
+        )
 
     sse = SseServerTransport("/messages/")
 
@@ -2866,10 +2968,13 @@ async def _run_sse(port: int, host: str = "127.0.0.1"):
         Route("/sse", endpoint=handle_sse),
         Mount("/messages/", app=sse.handle_post_message),
     ])
+    if token:
+        app = _BearerAuth(app, token)
 
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     s = uvicorn.Server(config)
-    print(f"Financial Analyst MCP server running on http://{host}:{port}/sse")
+    auth_note = "bearer auth on" if token else "no auth (loopback only)"
+    print(f"Financial Analyst MCP server running on http://{host}:{port}/sse ({auth_note})")
     await s.serve()
 
 

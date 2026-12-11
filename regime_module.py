@@ -16,10 +16,16 @@ Design:
 Exposed API (all return plain dicts → JSON-friendly for MCP):
     load_regime()                      -> full regime state
     regime_check(holdings=None)        -> live scan of every position vs its triggers
-    evaluate_thesis_break(ticker, ...) -> is a HOLD now a SELL? (2-of-N rule)
+    evaluate_thesis_break(ticker, ...) -> is a HOLD now a SELL? (hard stop alone, or 2-of-N fundamentals)
     weekend_prep(now_iso)              -> the 4-pass checklist + confirmed calendar
     update_trigger(ticker, **levels)   -> weekend-only edit of a trigger line
-    get_rules()                        -> the 7 discipline rules + bucket map
+    set_costs({ticker: cost})          -> broker average cost onto triggers (data, not a rule change)
+    adopt_book_rules(reason)           -> replace the rules with Minervini's risk rules (once)
+    get_rules()                        -> the discipline rules + bucket map
+
+Since 2026-10-29 the risk rules are Minervini's (trade_plan.py; Option A of
+reports/minervini-gap-analysis-20261028.md): stops at most 10% below cost, no
+adds below cost or the 50-day, and a hard stop exits on its own.
 """
 from __future__ import annotations
 
@@ -28,12 +34,51 @@ import json
 import os
 from typing import Any, Optional
 
+from trade_plan import add_block_reason
+
 # ── paths ─────────────────────────────────────────────────────────────────────
 _HERE = os.path.dirname(os.path.abspath(__file__))
 PORTFOLIO_DIR = os.path.join(_HERE, "portfolio")
 STATE_PATH = os.path.join(PORTFOLIO_DIR, "regime_state.json")
 
-# ── seed state (from the Sep-5 2026 assessment; edited only via update_trigger) ─
+# ── Minervini's risk rules (adopted 2026-10-29; PDF page refs) ────────────────
+# Shared by _SEED and adopt_book_rules so a fresh seed and a migrated file agree.
+_BOOK_RULES = [
+    "No unplanned buys — a buy must map to a pre-decided add-zone level.",
+    "Never average down — add only when price is above your cost AND above the 50-day (p82-84, p105).",
+    "Trim to fund, don't add net exposure blindly — new semi adds funded by trimming the watch bucket.",
+    "Max loss 10% from cost — every hard stop sits no more than 10% below cost and is never "
+    "widened for volatility (p45, p54).",
+    "Risk at most 2.5% of NetLiq at the stop; if 2xATR is wider than 10%, size down or skip (p143, p45).",
+    "No large position (5%+ of NetLiq) into earnings without a ~10% profit cushion (p96).",
+    "A stop is a stop — one stop order per position, at the broker, sized to the holding (p43).",
+    "Governance CRITICAL flags on mega-caps are ignored (ISS-model artifact).",
+    "One decision-journal entry per action: date, name, action, rule invoked, reason.",
+    "Weekend-only rule changes — levels/theses revised Sat/Sun, never intraday.",
+]
+_BOOK_BEHAVIOR = {
+    "core_compounder": "Hold while inside the book limits (stop <=10% below cost, risk <=2.5%). "
+                       "Add only above cost and the 50-day. Exit at the hard stop or on a "
+                       "fundamental thesis break.",
+    "high_conviction_cyclical": "Add only above cost and the 50-day; trim into spikes. "
+                                "Size to the 2.5% risk cap.",
+    "tracker": "Positions of observation, not conviction. Book limits still apply: hard stop "
+               "<=10% below cost.",
+}
+_BOOK_THESIS_BREAK = {
+    "rule": "A close below the hard stop exits on its own (p43: a stop is a stop). Otherwise a "
+            "name exits when 2+ of the fundamental conditions are met.",
+    "conditions": [
+        "Fundamental score negative for 2+ consecutive runs.",
+        "Altman in distress zone AND Piotroski <= 3.",
+        "Structural thesis catalyst invalidated (e.g. HBM demand collapse; foundry roadmap failure).",
+    ],
+}
+_MU_CHECKPOINT = ("Memory cycle (HBM/DRAM pricing) — same driver as SKHY. Plan added 2026-10-29; "
+                  "add zone and trim not set yet.")
+
+# ── seed state (levels from the Sep-5 2026 assessment, rules from the book;
+#    edited only via update_trigger) ─────────────────────────────────────────
 _SEED: dict[str, Any] = {
     "version": 1,
     "seeded_from": "Sep-5 2026 forensic assessment",
@@ -41,12 +86,12 @@ _SEED: dict[str, Any] = {
         "core_compounder": {
             "tickers": ["TSM", "NVDA", "AAPL", "MSFT", "GOOGL"],
             "horizon": "3-5yr+",
-            "behavior": "Hold through volatility. Add on macro dips. Exit only on thesis break.",
+            "behavior": _BOOK_BEHAVIOR["core_compounder"],
         },
         "high_conviction_cyclical": {
-            "tickers": ["SKHY"],
+            "tickers": ["SKHY", "MU"],
             "horizon": "12-24mo",
-            "behavior": "Add on dips into zone, trim into spikes. Manage 2.4-beta ride via sizing.",
+            "behavior": _BOOK_BEHAVIOR["high_conviction_cyclical"],
         },
         "cyclical_turnaround": {
             "tickers": ["AMD", "INTC"],
@@ -61,7 +106,7 @@ _SEED: dict[str, Any] = {
         "tracker": {
             "tickers": ["AMZN", "META", "IBKR", "TEAM", "NFLX", "UBER", "ONON"],
             "horizon": "n/a",
-            "behavior": "Positions of observation, not conviction. No active management.",
+            "behavior": _BOOK_BEHAVIOR["tracker"],
         },
     },
     # per-ticker pre-committed levels. null = not applicable.
@@ -71,7 +116,7 @@ _SEED: dict[str, Any] = {
         "SKHY": {"hard_stop": 133.80, "add_lo": 156.0, "add_hi": 160.0, "trim": 247.0,
                  "checkpoint": "HBM4 competitiveness + DRAM pricing. FX (won) moves are NOT thesis moves."},
         "NVDA": {"hard_stop": None,   "add_lo": 209.0, "add_hi": 219.0, "trim": None,
-                 "checkpoint": "AI-capex cycle. Watch hyperscaler capex guidance. Trailing 20% stop."},
+                 "checkpoint": "AI-capex cycle. Watch hyperscaler capex guidance."},
         "AAPL": {"hard_stop": 290.0,  "add_lo": None,  "add_hi": None,  "trim": None,
                  "checkpoint": "Services growth primary; hardware cycle secondary."},
         "MSFT": {"hard_stop": None,   "add_lo": None,  "add_hi": None,  "trim": None,
@@ -88,25 +133,11 @@ _SEED: dict[str, Any] = {
                  "checkpoint": "Oil-margin pressure + weakest score (Sep-5). Watch-only; trim candidate."},
         "TSLA": {"hard_stop": None,   "add_lo": None,  "add_hi": None,  "trim": None,
                  "checkpoint": "Watch bucket. High beta; no active thesis."},
+        "MU":   {"hard_stop": None,   "add_lo": None,  "add_hi": None,  "trim": None,
+                 "checkpoint": _MU_CHECKPOINT},
     },
-    "rules": [
-        "No unplanned buys — a buy must map to a pre-decided add-zone level.",
-        "No averaging down on a thesis break — add only on macro/price dips of a name whose fundamentals are intact.",
-        "Trim to fund, don't add net exposure blindly — new semi adds funded by trimming the watch bucket.",
-        "Size for the drawdown, not the target — SKHY (vol ~126%) sized so a -35% drawdown is survivable.",
-        "Governance CRITICAL flags on mega-caps are ignored (ISS-model artifact).",
-        "One decision-journal entry per action: date, name, action, rule invoked, reason.",
-        "Weekend-only rule changes — levels/theses revised Sat/Sun, never intraday.",
-    ],
-    "thesis_break": {
-        "rule": "A name exits the book (regardless of price) when 2+ conditions are met.",
-        "conditions": [
-            "Fundamental score negative for 2+ consecutive runs.",
-            "Altman in distress zone AND Piotroski <= 3.",
-            "Structural thesis catalyst invalidated (e.g. HBM demand collapse; foundry roadmap failure).",
-            "Price closes below the hard-stop line.",
-        ],
-    },
+    "rules": list(_BOOK_RULES),
+    "thesis_break": json.loads(json.dumps(_BOOK_THESIS_BREAK)),
     # confirmed forward calendar — verify live each week; dates drift.
     "calendar": {
         "fomc_2026": ["2026-09-15/16 (with SEP/dot-plot)", "2026-10-27/28", "2026-12-08/09 (with SEP)"],
@@ -164,7 +195,9 @@ def _live_prices(tickers: list[str]) -> dict[str, Optional[float]]:
 
 
 # ── core: classify one position against its triggers ───────────────────────────
-def _classify(px: Optional[float], cfg: dict) -> dict[str, Any]:
+def _classify(px: Optional[float], cfg: dict, sma50: Optional[float] = None) -> dict[str, Any]:
+    """sma50 is optional (premarket_brief passes price only); the cost gate
+    still applies once set_costs has written the broker cost onto cfg."""
     if px is None:
         return {"status": "NO_PRICE", "signal": "hold", "detail": "price unavailable"}
     hs, lo, hi, tr = cfg.get("hard_stop"), cfg.get("add_lo"), cfg.get("add_hi"), cfg.get("trim")
@@ -177,6 +210,11 @@ def _classify(px: Optional[float], cfg: dict) -> dict[str, Any]:
     if tr and px >= tr:
         return {"status": "TRIM_TARGET", "signal": "trim",
                 "detail": f"price ${px:.2f} >= trim target ${tr:.2f}"}
+    if lo and (px < lo or (hi and px <= hi * 1.01)):
+        blocked = add_block_reason(px, cfg.get("cost"), sma50)
+        if blocked:
+            return {"status": "ADD_BLOCKED", "signal": "hold",
+                    "detail": f"add zone suspended — {blocked}"}
     if lo and hi and lo <= px <= hi * 1.01:
         return {"status": "IN_ADD_ZONE", "signal": "add",
                 "detail": f"in add zone ${lo:.0f}-${hi:.0f}"}
@@ -192,20 +230,25 @@ def regime_check(holdings: Optional[dict[str, float]] = None) -> dict[str, Any]:
     holdings: optional {ticker: quantity} to weight alerts; if None, scans all
     tickers that have a trigger defined.
     """
+    from trade_plan import book_quotes
     state = load_regime()
     triggers = state["triggers"]
     tickers = list(triggers.keys())
-    prices = _live_prices(tickers)
+    quotes = book_quotes(tickers)
 
     rows, alerts = [], []
     for t in tickers:
         cfg = triggers[t]
-        px = prices.get(t)
-        cls = _classify(px, cfg)
+        px, sma50 = quotes[t]["price"], quotes[t]["sma50"]
+        cost = cfg.get("cost")
+        cls = _classify(px, cfg, sma50)
         row = {
             "ticker": t,
             "bucket": _bucket_of(state, t),
             "price": px,
+            "cost": cost,
+            "cushion": round(px / cost - 1, 4) if (px and cost) else None,
+            "sma50": round(sma50, 2) if sma50 else None,
             "status": cls["status"],
             "signal": cls["signal"],
             "detail": cls["detail"],
@@ -233,7 +276,8 @@ def evaluate_thesis_break(ticker: str, fundamental_negative_runs: int = 0,
                           piotroski: Optional[int] = None,
                           catalyst_invalidated: bool = False,
                           price: Optional[float] = None) -> dict[str, Any]:
-    """Apply the 2-of-N thesis-break test. Returns whether the name should exit."""
+    """Should the name exit? A close below the hard stop exits on its own (p43);
+    the 2-of-N test covers the fundamental conditions only."""
     state = load_regime()
     ticker = ticker.upper()
     cfg = state["triggers"].get(ticker, {})
@@ -246,15 +290,21 @@ def evaluate_thesis_break(ticker: str, fundamental_negative_runs: int = 0,
         conditions.append(f"Altman distress (Z={altman_z}) AND Piotroski <=3 ({piotroski})")
     if catalyst_invalidated:
         conditions.append("Structural thesis catalyst invalidated")
-    if price is not None and hs and price <= hs:
-        conditions.append(f"Price ${price:.2f} closed below hard stop ${hs:.2f}")
+    stop_hit = bool(price is not None and hs and price <= hs)
 
     broken = len(conditions) >= 2
+    if stop_hit:
+        verdict = f"EXIT — price ${price:.2f} is below the hard stop ${hs:.2f}; a stop is a stop"
+    elif broken:
+        verdict = "EXIT — thesis broken (2+ fundamental conditions)"
+    else:
+        verdict = "HOLD/trim — thesis intact (< 2 fundamental conditions met)"
     return {
         "ticker": ticker,
+        "exit": stop_hit or broken,
+        "stop_hit": stop_hit,
         "thesis_broken": broken,
-        "verdict": "EXIT — thesis broken (2+ conditions)" if broken
-                   else "HOLD/trim — thesis intact (< 2 conditions met)",
+        "verdict": verdict,
         "conditions_met": conditions,
         "conditions_count": len(conditions),
         "rule": state["thesis_break"]["rule"],
@@ -277,6 +327,10 @@ def weekend_prep(now_iso: str) -> dict[str, Any]:
         import inbox_finance as _inbox
         inbox = _inbox.scan_finance_inbox(days=7, max_results=30, tickers=tickers)
         inbox_relevant = inbox.get("holdings_relevant", []) if "error" not in inbox else []
+    except ModuleNotFoundError as exc:
+        import logging
+        logging.getLogger(__name__).warning("inbox_finance not built: finance inbox unavailable (%s)", exc)
+        inbox_relevant = []
     except Exception:
         inbox_relevant = []
     return {
@@ -328,6 +382,73 @@ def update_trigger(ticker: str, hard_stop: Optional[float] = None,
     _save(state)
     return {"status": "updated", "ticker": ticker, "trigger": cfg,
             "note": "Rule change recorded. Convention: edit triggers on weekends only."}
+
+
+def set_costs(costs: dict[str, Optional[float]]) -> list[str]:
+    """Write the broker's average cost onto existing triggers (None clears it).
+    Broker data, not a rule change — no history entry. Returns tickers changed."""
+    state = load_regime()
+    done = []
+    for t, c in costs.items():
+        cfg = state["triggers"].get(t.upper())
+        if cfg is None:
+            continue
+        v = round(float(c), 4) if c is not None else None
+        if cfg.get("cost") != v:
+            cfg["cost"] = v
+            done.append(t.upper())
+    if done:
+        _save(state)
+    return done
+
+
+def adopt_book_rules(reason: str = "", now_iso: str = "") -> dict[str, Any]:
+    """Replace the rules, bucket text and thesis-break test with the book's
+    (Option A). Safe to re-run: once adopted it changes nothing."""
+    state = load_regime()
+    buckets, triggers = state["buckets"], state["triggers"]
+    before = {"rules": state.get("rules"), "thesis_break": state.get("thesis_break"),
+              "behavior": {k: buckets[k].get("behavior") for k in _BOOK_BEHAVIOR if k in buckets},
+              "NVDA_checkpoint": (triggers.get("NVDA") or {}).get("checkpoint"),
+              "MU_bucket": _bucket_of(state, "MU"), "MU_trigger": triggers.get("MU")}
+    changes = []
+    if state.get("rules") != _BOOK_RULES:
+        state["rules"] = list(_BOOK_RULES)
+        changes.append("rules")
+    if state.get("thesis_break") != _BOOK_THESIS_BREAK:
+        state["thesis_break"] = json.loads(json.dumps(_BOOK_THESIS_BREAK))
+        changes.append("thesis_break")
+    for name, text in _BOOK_BEHAVIOR.items():
+        if name in buckets and buckets[name].get("behavior") != text:
+            buckets[name]["behavior"] = text
+            changes.append(f"behavior:{name}")
+    nv = triggers.get("NVDA")
+    if nv and "Trailing 20% stop." in (nv.get("checkpoint") or ""):
+        nv["checkpoint"] = nv["checkpoint"].replace("Trailing 20% stop.", "").strip()
+        changes.append("NVDA trailing 20% stop removed")
+    if _bucket_of(state, "MU") is None:
+        buckets["high_conviction_cyclical"]["tickers"].append("MU")
+        changes.append("MU -> high_conviction_cyclical")
+    if "MU" not in triggers:
+        triggers["MU"] = {"hard_stop": None, "add_lo": None, "add_hi": None, "trim": None,
+                          "checkpoint": _MU_CHECKPOINT}
+        changes.append("MU trigger")
+    if not changes:
+        return {"status": "already_adopted", "changes": [], "book_rules": state.get("book_rules")}
+    when = now_iso or _now_iso()
+    state["book_rules"] = {"adopted": when,
+                           "source": "Minervini, Think & Trade Like a Champion (2017)",
+                           "decision": "Option A — reports/minervini-gap-analysis-20261028.md"}
+    state.setdefault("history", []).append({
+        "when": when, "ticker": "ALL", "before": before,
+        "after": {"rules": state["rules"], "thesis_break": state["thesis_break"],
+                  "behavior": {k: buckets[k]["behavior"] for k in _BOOK_BEHAVIOR if k in buckets},
+                  "NVDA_checkpoint": (triggers.get("NVDA") or {}).get("checkpoint"),
+                  "MU_bucket": _bucket_of(state, "MU"), "MU_trigger": triggers.get("MU")},
+        "changes": changes, "reason": reason,
+    })
+    _save(state)
+    return {"status": "adopted", "changes": changes, "book_rules": state["book_rules"]}
 
 
 def get_rules() -> dict[str, Any]:

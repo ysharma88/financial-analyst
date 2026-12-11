@@ -95,9 +95,9 @@ def _earnings_quality(eq: Optional[dict]) -> Optional[dict]:
     s = 0.0
     r: list[str] = []
     sig = str(eq.get("signal", "")).upper()
-    if "GOOD" in sig or "ABOVE" in sig or "HIGH" in sig:
+    if any(w in sig for w in ("GOOD", "ABOVE", "HIGH", "BULLISH")):
         s += 0.6; r.append(f"Earnings quality {eq.get('signal')}")
-    elif "POOR" in sig or "BELOW" in sig or "LOW" in sig:
+    elif any(w in sig for w in ("POOR", "BELOW", "LOW", "BEARISH")):
         s -= 0.6; r.append(f"Earnings quality {eq.get('signal')}")
     # Sloan: high accruals = low-quality earnings (bearish), regardless of headline.
     sloan = eq.get("sloan_accruals_ratio")
@@ -117,8 +117,10 @@ def _forensic(fn: Optional[dict]) -> Optional[dict]:
     v = str(fn.get("verdict", "")).lower()
     if "clean" in v or "transparent" in v:
         s += 0.5; r.append(f"MD&A forensic verdict: {fn.get('verdict')}")
-    elif "aggressive" in v or "evasive" in v or "concern" in v or "manipul" in v:
+    elif any(w in v for w in ("aggressive", "evasive", "concern", "manipul", "red flag", "critical")):
         s -= 0.8; r.append(f"MD&A forensic verdict: {fn.get('verdict')}")
+    elif "watch" in v:
+        s -= 0.35; r.append(f"MD&A forensic verdict: {fn.get('verdict')}")
     lm = fn.get("lm") or {}
     dp = lm.get("deception_phrases") or []
     if dp:
@@ -207,13 +209,14 @@ def _governance(g: Optional[dict]) -> Optional[dict]:
     s = 0.0
     r: list[str] = []
     lvl = str(g.get("risk_level", "")).upper()
-    if lvl == "CRITICAL":
-        s -= 1.0; r.append(f"Governance risk CRITICAL ({g.get('risk_score')}/100)")
-    elif lvl == "HIGH":
-        s -= 0.7; r.append(f"Governance risk HIGH ({g.get('risk_score')}/100)")
+    if lvl in ("CRITICAL", "SEVERE"):
+        s -= 1.0; r.append(f"Governance risk {lvl} ({g.get('risk_score')}/100)")
+    elif lvl in ("HIGH", "ELEVATED"):
+        s -= 0.7; r.append(f"Governance risk {lvl} ({g.get('risk_score')}/100)")
     elif lvl in ("LOW", "MINIMAL"):
         s += 0.3; r.append(f"Governance risk {lvl}")
-    crit = [f for f in (g.get("red_flags") or []) if f.get("severity") == "CRITICAL"]
+    crit = [f for f in (g.get("red_flags") or [])
+            if isinstance(f, dict) and f.get("severity") == "CRITICAL"]
     if crit:
         r.append(f"{len(crit)} CRITICAL flag(s): {crit[0].get('title')}")
     return _stance(s, r)
@@ -464,7 +467,11 @@ def _load_weights(horizon_days: int):
         return layer_weights.empirical_weights(horizon_days=horizon_days, source="thesis")
     except Exception as exc:  # pragma: no cover - defensive
         import logging
-        logging.getLogger(__name__).debug("layer weights unavailable: %s", exc)
+        log = logging.getLogger(__name__)
+        if isinstance(exc, ModuleNotFoundError):
+            log.warning("layer_weights not built: contradiction layers use equal weights (%s)", exc)
+        else:
+            log.debug("layer weights unavailable: %s", exc)
 
         class _Equal:
             calibrated = False

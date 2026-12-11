@@ -18,6 +18,7 @@ def _plotly_chart(fig, **kwargs):
 from plotly.subplots import make_subplots
 import pandas as pd
 import numpy as np
+import hmac
 import json
 import os
 import sys
@@ -157,9 +158,12 @@ st.markdown("""
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
     html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
+    /* NOTE: base theme colors (dark navy bg, indigo accent, text) now live in
+       .streamlit/config.toml. The Inter @import/font-family above stays here
+       because config.toml cannot load a webfont. */
 
-    /* Sidebar clean */
-    section[data-testid="stSidebar"] { background: #0d0f1a; border-right: 1px solid rgba(255,255,255,0.06); }
+    /* Sidebar: border + compact type (background comes from config.toml) */
+    section[data-testid="stSidebar"] { border-right: 1px solid rgba(255,255,255,0.06); }
     section[data-testid="stSidebar"] * { font-size: 0.85rem; }
 
     /* Metric cards */
@@ -253,6 +257,20 @@ st.markdown("""
 # ---------------------------------------------------------------------------
 # Authentication gate
 # ---------------------------------------------------------------------------
+_DEFAULT_AUTHORIZED_EMAIL = "yogesh.gwalior@gmail.com"
+
+
+def _authorised_email() -> str:
+    """Owner email: env AUTHORIZED_EMAIL, else secrets, else the default."""
+    email = (os.getenv("AUTHORIZED_EMAIL", "") or "").strip()
+    if not email:
+        try:
+            email = str(st.secrets.get("AUTHORIZED_EMAIL", "")).strip()
+        except Exception:
+            email = ""
+    return email or _DEFAULT_AUTHORIZED_EMAIL
+
+
 def _password_gate() -> bool:
     """Lightweight password gate for when Google OIDC isn't configured.
 
@@ -272,15 +290,9 @@ def _password_gate() -> bool:
         except Exception:
             password = ""
     if not password:
-        return True  # no password set anywhere -> open local dev mode
+        return True  # no password set anywhere -> open, no password enforced
 
-    authorised_email = (os.getenv("AUTHORIZED_EMAIL", "") or "").strip()
-    if not authorised_email:
-        try:
-            authorised_email = str(st.secrets.get("AUTHORIZED_EMAIL", "")).strip()
-        except Exception:
-            authorised_email = ""
-    authorised_email = authorised_email or "yogesh.gwalior@gmail.com"
+    authorised_email = _authorised_email()
 
     if st.session_state.get("_pw_ok"):
         return True
@@ -299,7 +311,7 @@ def _password_gate() -> bool:
         entered = st.text_input("Password", type="password", key="_pw_input",
                                 label_visibility="collapsed", placeholder="Enter password")
         if st.button("Unlock", width="stretch", type="primary"):
-            if entered == password:
+            if hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
                 st.session_state["_pw_ok"] = True
                 st.rerun()
             else:
@@ -374,7 +386,11 @@ def _auth_gate():
         # TOML array: ["a@b.com", "c@d.com"]
         approved = {e.strip().lower() for e in raw_approved if e.strip()}
 
-    if approved and user_email not in approved:
+    # Fail closed: an empty approved list falls back to the owner email, and an
+    # unknown or empty user email is always denied.
+    if not approved:
+        approved = {_authorised_email().lower()}
+    if user_email not in approved:
         st.error(
             f"Access denied. **{user_email or 'Unknown user'}** is not on the approved list.\n\n"
             "Contact the administrator to request access."
@@ -1250,7 +1266,7 @@ def run_single_analysis(ticker: str, period: str, f_weight: int):
     risk_profile = risk_mgr.analyze(
         df=history,
         entry_price=company_info["price"] or 0,
-        account_size=100_000,
+        account_size=None,  # last IBKR NetLiq (ibkr_sync.account_equity); $100k only if never read
         risk_pct=1.0,
         target_prices=target_list or None,
     )
@@ -2202,6 +2218,92 @@ def _render_freshness_bar(ticker: str, freshness: dict, period: str, f_weight: i
 
 # Render single-stock deep dive
 # ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cycle_read_cached(ticker: str):
+    import cycle_check
+    return cycle_check.assess(ticker)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _adr_premium_cached(ticker: str):
+    import adr_premium
+    return adr_premium.premium(ticker)
+
+
+def _render_cycle_and_adr(ticker: str):
+    """Cycle-position (P/E-trap) card + ADR premium tracker. Both degrade to
+    nothing when the name isn't cyclical / isn't an ADR, or data is missing."""
+    try:
+        cread = _cycle_read_cached(ticker)
+    except Exception:
+        cread = None
+    if cread is not None:
+        st.markdown("##### 🔄 Cycle Position — is the P/E flattering?")
+        colour = {"Peak-margin": "#FF1744", "Trough-margin": "#00C853"}.get(cread.phase, "#FFA726")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Operating margin now", f"{cread.current_margin:.0%}",
+                  help="Trailing 4 quarters (or latest fiscal year).")
+        c2.metric(f"{cread.window_years}-yr average", f"{cread.avg_margin:.0%}")
+        c3.metric("vs normal", f"{cread.margin_ratio:.1f}×" if cread.margin_ratio else "n/a",
+                  help="Current margin ÷ multi-year average. Far above 1× = 'summer' earnings.")
+        c4.metric("Normalised P/E", f"{cread.normalized_pe:.1f}×" if cread.normalized_pe else "n/a",
+                  help="Trailing P/E restated at average margins — what the P/E would be on normal earnings.")
+        st.markdown(f"<span style='color:{colour};font-weight:600'>{cread.phase}</span> · "
+                    f"tier: {cread.tier} · Fundamental-score damping: {cread.damping:.0%}",
+                    unsafe_allow_html=True)
+        st.caption(cread.note)
+        if cread.annual_margins:
+            st.caption("Annual operating margins: " + " · ".join(
+                f"{y}: {m:.0%}" for y, m in cread.annual_margins.items()))
+
+    try:
+        import adr_premium
+        is_adr = adr_premium.supported(ticker)
+    except Exception:
+        is_adr = False
+    if not is_adr:
+        return
+    pr = _adr_premium_cached(ticker)
+    st.markdown(f"##### 🌏 ADR Premium vs {adr_premium.ADR_MAP[ticker.upper()]['local_name']}")
+    if pr is None:
+        st.info("ADR premium unavailable (home-market or FX feed missing).")
+        return
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric("Premium (last US close)", f"{pr.premium:+.1%}",
+              f"{(pr.premium - pr.premium_20d) * 100:+.1f} pts vs 20-day avg" if pr.premium_20d is not None else None,
+              delta_color="off")
+    a2.metric("Fair value per ADR", f"${pr.fair_adr:.2f}",
+              help=f"Latest {pr.local} {pr.local_price:,.0f} {pr.cfg['ccy']} ÷ FX {pr.fx:,.1f} × "
+                   f"{pr.cfg['ords_per_adr']} shares per ADR.")
+    a3.metric("Implied ADR now", f"${pr.adr_at(pr.premium):.2f}",
+              help="Today's home price at the last observed premium — useful before the US open.")
+    a4.metric("Premium range", f"{pr.premium_min:.0%} – {pr.premium_max:.0%}")
+
+    fig = go.Figure(go.Scatter(x=pr.history.index, y=pr.history["premium"] * 100,
+                               mode="lines", line=dict(color="#4FC3F7", width=2), name="Premium %"))
+    fig.add_hline(y=0, line=dict(color="#888", dash="dot"))
+    fig.update_layout(height=220, margin=dict(l=10, r=10, t=10, b=10),
+                      yaxis_title="Premium %", template="plotly_dark", showlegend=False)
+    st.plotly_chart(fig, use_container_width=True)
+
+    rows = []
+    for p in (pr.premium, 0.20, 0.10, 0.0):
+        rows.append({"If premium is": f"{p:.0%}" + (" (now)" if p == pr.premium else ""),
+                     "ADR price at today's home price": f"${pr.adr_at(p):.2f}",
+                     "Change vs last close": f"{pr.adr_at(p) / pr.adr_price - 1:+.1%}"})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+    lvl = st.number_input("Translate an ADR level (e.g. your stop) into the home-market price",
+                          min_value=0.0, value=float(round(pr.adr_price * 0.8, 2)), step=1.0,
+                          key=f"adr_lvl_{ticker}")
+    if lvl:
+        st.caption(" · ".join(
+            f"at {p:.0%} premium → {pr.cfg['ccy']} {pr.local_trigger(lvl, p):,.0f}"
+            for p in (pr.premium, 0.20, 0.0)))
+    st.caption("Sessions don't overlap, so one day's premium is noisy — watch the trend. "
+               + pr.cfg.get("session_note", ""))
+
+
 def render_stock_detail(ticker: str, data: dict):
     company_info = data["company_info"]
     fund_data = data["fund_data"]
@@ -2782,6 +2884,8 @@ def render_stock_detail(ticker: str, data: dict):
     with tab_valuation:
         dcf = data.get("dcf_result")
         qs = data.get("quality_scores")
+
+        _render_cycle_and_adr(ticker)
 
         st.markdown("##### DCF Intrinsic Value (3-Stage Model)")
         if dcf and dcf.intrinsic_value and not getattr(dcf, "error", None):
@@ -4147,6 +4251,290 @@ def _premarket_brief_cached(book_key, with_sentiment):
     return _pb.run(book=book, with_sentiment=with_sentiment)
 
 
+def _cluster_edges(book):
+    """Every link between two HELD names in the supply graph, one row per pair.
+    Returns [{a, b, kinds, detail}]: kinds ⊆ {'Supply chain', 'Competitor'} (a
+    pair can be both, e.g. supplier AND rival), detail says who supplies whom
+    and/or the arena they compete in."""
+    import supply_graph as _sg
+    bookset, pairs = set(book), {}
+    for tk in book:
+        n = _sg.neighbors(tk)
+        if not n.get("in_graph"):
+            continue
+        for grp, kind in (("suppliers", "Supply chain"), ("customers", "Supply chain"),
+                          ("competitors", "Competitor")):
+            for x in n.get(grp) or []:
+                nb = x["ticker"]
+                if nb not in bookset or nb == tk:
+                    continue
+                if grp == "suppliers":
+                    detail = f"{nb} supplies {tk}: {x.get('what', '')}"
+                elif grp == "customers":
+                    detail = f"{tk} supplies {nb}: {x.get('what', '')}"
+                else:
+                    detail = f"compete in {x.get('arena', '')}"
+                e = pairs.setdefault(tuple(sorted((tk, nb))), {"a": tk, "b": nb, "kinds": [], "details": []})
+                if kind not in e["kinds"]:
+                    e["kinds"].append(kind)
+                if detail not in e["details"]:
+                    e["details"].append(detail)
+    return [{"a": e["a"], "b": e["b"], "kinds": e["kinds"], "detail": " · ".join(e["details"])}
+            for e in pairs.values()]
+
+
+@st.fragment
+def _render_concentration_clusters(book):
+    """Interactive cluster panel: exposure ranking, filterable pair list, and a
+    shock simulator over supply_graph.read_through(). Runs as a fragment so
+    filter changes rerun only this panel, not the whole cockpit."""
+    import pandas as _pd
+    try:
+        import supply_graph as _sg
+        edges = _cluster_edges(book)
+    except Exception as exc:
+        st.caption(f"Cluster map unavailable: {exc}")
+        return
+    if not edges:
+        st.caption("No two holdings are directly linked in the supply-chain graph "
+                   "(coverage is curated — absence isn't proof of independence).")
+        return
+
+    st.caption("Holdings linked in the supply-chain graph — a shock to one reads through "
+               "to the other. Curated graph: a missing link means 'not modelled', not 'independent'.")
+
+    # 1) exposure ranking — which holdings are hubs of correlated risk
+    deg = {}
+    for e in edges:
+        for x, y in ((e["a"], e["b"]), (e["b"], e["a"])):
+            deg.setdefault(x, set()).add(y)
+    hub = _pd.DataFrame(
+        [{"Holding": t, "Linked holdings": len(v), "Share of book": len(v) / max(len(book) - 1, 1),
+          "Linked to": ", ".join(sorted(v))} for t, v in deg.items()]
+    ).sort_values("Linked holdings", ascending=False)
+    st.markdown("**Exposure map** — a shock to the top names touches the most of your book")
+    st.dataframe(hub, hide_index=True, width="stretch",
+                 column_config={"Share of book": st.column_config.ProgressColumn(
+                     format="percent", min_value=0.0, max_value=1.0)})
+
+    # 2) filterable pair list
+    fc1, fc2 = st.columns([1, 1])
+    kinds = fc1.multiselect("Relationship", ["Supply chain", "Competitor"],
+                            default=["Supply chain", "Competitor"], key="_cl_kinds")
+    def _sync_subject():
+        # keep the shock simulator on the holding the user just focused
+        if st.session_state.get("_cl_focus") in deg:
+            st.session_state["_cl_subject"] = st.session_state["_cl_focus"]
+    focus = fc2.selectbox("Focus on holding", ["All holdings"] + sorted(deg), key="_cl_focus",
+                          on_change=_sync_subject)
+    rows = [e for e in edges if set(e["kinds"]) & set(kinds)
+            and (focus == "All holdings" or focus in (e["a"], e["b"]))]
+    st.markdown(f"**Linked pairs** ({len(rows)} of {len(edges)})")
+    if rows:
+        st.dataframe(_pd.DataFrame([{"Pair": f"{e['a']} ↔ {e['b']}", "Relationship": " + ".join(e["kinds"]),
+                                     "How they're linked": e["detail"]} for e in rows]),
+                     hide_index=True, width="stretch")
+    else:
+        st.caption("No pairs match the current filters.")
+
+    # 3) shock simulator — run the read-through engine on demand
+    st.markdown("**What-if shock** — if one holding moves, which of your other holdings move with it?")
+    sc1, sc2, sc3 = st.columns([1, 1, 1])
+    names = sorted(deg)
+    subject = sc1.selectbox("Holding", names, key="_cl_subject")
+    direction = sc2.radio("Shock", ["negative", "positive"], horizontal=True, key="_cl_dir",
+                          format_func=lambda d: "▼ Bad news" if d == "negative" else "▲ Good news")
+    driver = sc3.selectbox("Driven by", ["demand", "supply", "pricing", "idiosyncratic"], key="_cl_drv",
+                           help="Why it moved changes the read-through: a demand miss hits suppliers, "
+                                "a supply constraint helps rivals, an idiosyncratic move stays put.")
+    rt = _sg.read_through(subject, direction=direction, driver=driver,
+                          portfolio=list(book), use_ai=False)
+    hits = [h for h in rt.get("portfolio_hits", []) if h.get("ticker") != subject]
+    if hits:
+        _arrow = {"positive": "▲ helped", "negative": "▼ hurt", "neutral": "— little effect"}
+        st.dataframe(_pd.DataFrame([{
+            "Your holding": h["ticker"],
+            "Effect": _arrow.get(h.get("read_through"), h.get("read_through", "")),
+            "Link": h.get("what") or h.get("arena") or "",
+            "Why": h.get("rationale", ""),
+        } for h in hits]), hide_index=True, width="stretch")
+    else:
+        st.caption(f"No other holding reads through from a {direction} {driver} shock to {subject}.")
+
+    if st.button(f"🔍 Load {subject} into the sidebar for full analysis", key="_cl_analyze"):
+        st.session_state["_ticker_prefill"] = subject
+        st.rerun(scope="app")
+
+
+_SJ_CALLS = ["add", "buy", "trim", "sell", "exit", "tighten", "hold"]
+
+
+def _sj_rerun():
+    """Rerun just the journal fragment; fall back to a full rerun when the click
+    arrived on a full-app run (fragment scope is only legal in fragment reruns)."""
+    try:
+        st.rerun(scope="fragment")
+    except Exception:
+        st.rerun()
+
+
+@st.fragment
+def _render_signal_journal(book, focus=None, k="sj"):
+    """Interactive signal journal: record today's pre-committed triggers (or a
+    manual call), score matured calls against what the price actually did, and
+    review the hit-rate. Fragment so journal actions don't rerun the cockpit.
+    `focus` limits the table to one ticker (per-stock tab); `k` namespaces keys."""
+    import pandas as _pd
+    try:
+        import signal_journal as _sj
+        s = _sj.get_signal_stats()
+        rows = _sj.list_signals("all", limit=500)
+    except Exception as exc:
+        st.caption(f"Signal journal unavailable: {exc}")
+        return
+
+    def _pct(v):
+        return f"{v:.0f}%" if v is not None else "—"
+
+    due = [r for r in rows if not r.get("resolved_ts") and r.get("age_days") is not None
+           and r["age_days"] >= (r.get("horizon_days") or 30)]
+    m = st.columns(5)
+    m[0].metric("Calls logged", s.get("total_signals", 0))
+    m[1].metric("Open", s.get("unresolved", 0),
+                delta=f"{len(due)} ready to score" if due else None, delta_color="off")
+    m[2].metric("Scored", s.get("resolved", 0))
+    m[3].metric("Exit/trim hit-rate", _pct(s.get("sell_accuracy")),
+                help="Share of exit/trim/tighten calls followed by a fall over their horizon "
+                     "— i.e. acting on them avoided an adverse move.")
+    m[4].metric("Add/buy hit-rate", _pct(s.get("buy_accuracy")),
+                help="Share of add/buy calls followed by a rise over their horizon.")
+
+    if not rows:
+        st.info("Nothing journaled yet, so there's nothing to score. Record today's triggers "
+                "below; each call is checked against the actual price after its horizon "
+                "(default 30 days), which is how the hit-rates fill in.")
+
+    # 1) record — today's regime triggers, or a manual call
+    a, b = st.columns([3, 2])
+    with a:
+        try:
+            chk = _portfolio_regime_snapshot()["check"]
+            actionable = [p for p in chk.get("positions", [])
+                          if p.get("signal") != "hold" and p.get("price") is not None]
+        except Exception as exc:
+            chk, actionable = None, []
+            st.caption(f"Regime triggers unavailable: {exc}")
+        open_keys = {(r["ticker"], r["signal"]) for r in rows if not r.get("resolved_ts")}
+        new = [p for p in actionable if (p["ticker"].upper(), p["signal"]) not in open_keys]
+        st.markdown("**Today's pre-committed triggers**")
+        if actionable:
+            st.dataframe(_pd.DataFrame([{
+                "Ticker": p["ticker"], "Call": p["signal"].upper(), "Price": p["price"],
+                "Why": p["detail"],
+                "Journal": "new" if p in new else "already open"} for p in actionable]),
+                hide_index=True, width="stretch",
+                column_config={"Price": st.column_config.NumberColumn(format="$%.2f")})
+        else:
+            st.caption("No holding is at a trigger right now — nothing to record.")
+        hz = st.select_slider("Score after", options=[5, 10, 20, 30, 60, 90], value=30,
+                              format_func=lambda d: f"{d} days", key=f"{k}_hz")
+        if st.button(f"📸 Record {len(new)} new trigger(s)", key=f"{k}_snap",
+                     disabled=not new, type="primary"):
+            res = _sj.snapshot_regime({"positions": new}, horizon_days=hz)
+            st.toast(f"Recorded {', '.join(res['logged']) or 'nothing'}")
+            _sj_rerun()
+    with b:
+        with st.form(f"{k}_manual", clear_on_submit=True, border=True):
+            st.markdown("**Log your own call**")
+            opts = list(book) or ["SPY"]
+            tk = st.selectbox("Holding", opts,
+                              index=opts.index(focus) if focus in opts else 0)
+            call = st.selectbox("Call", _SJ_CALLS, format_func=str.upper)
+            mhz = st.select_slider("Score after", options=[5, 10, 20, 30, 60, 90], value=30,
+                                   format_func=lambda d: f"{d} days")
+            note = st.text_input("Why (optional)", placeholder="e.g. holistic STRONG BUY +0.55")
+            if st.form_submit_button("➕ Log call"):
+                _sj.log_signal(tk, call, note=note, source="manual", horizon_days=mhz,
+                               fetch_price=True)
+                st.toast(f"Logged {call.upper()} {tk} at the current price")
+                _sj_rerun()
+
+    if not rows:
+        return
+
+    # 2) review — filterable table; select rows to score now or delete
+    st.markdown("**Journal**")
+    f1, f2 = st.columns([2, 3])
+    status = f1.radio("Show", ["All", "Open", "Scored"], horizontal=True, key=f"{k}_st")
+    names = sorted({r["ticker"] for r in rows})
+    pick = f2.multiselect("Tickers", names, default=[focus] if focus in names else [],
+                          placeholder="All tickers", key=f"{k}_tk")
+    view = [r for r in rows
+            if (status == "All" or (status == "Open") == (not r.get("resolved_ts")))
+            and (not pick or r["ticker"] in pick)]
+    if not view:
+        st.caption("No entries match these filters.")
+    else:
+        df = _pd.DataFrame([{
+            "id": r["id"],
+            "Logged": (r["ts"] or "")[:10],
+            "Ticker": r["ticker"],
+            "Call": r["signal"].upper(),
+            "From": r.get("source") or "—",
+            "Price then": r.get("price_at_signal"),
+            "Horizon": min((r.get("age_days") or 0) / (r.get("horizon_days") or 30), 1.0)
+                       if not r.get("resolved_ts") else 1.0,
+            "Move": r.get("outcome_pct"),
+            "vs SPY": r.get("excess_pct"),
+            "Result": ("✅ right" if r.get("correct") == 1 else "❌ wrong" if r.get("correct") == 0
+                       else "— not scored" if r.get("resolved_ts") else "⏳ open"),
+            "Note": r.get("note") or "",
+        } for r in view])
+        ev = st.dataframe(
+            df, hide_index=True, width="stretch", on_select="rerun",
+            selection_mode="multi-row", key=f"{k}_tbl",
+            column_config={
+                "id": None,
+                "Price then": st.column_config.NumberColumn(format="$%.2f"),
+                "Horizon": st.column_config.ProgressColumn(
+                    "Horizon elapsed", min_value=0.0, max_value=1.0, format="percent"),
+                "Move": st.column_config.NumberColumn(format="%+.1f%%"),
+                "vs SPY": st.column_config.NumberColumn(format="%+.1f%%"),
+            })
+        sel = [int(df.iloc[i]["id"]) for i in (ev.selection.rows if ev else [])]
+        c1, c2, c3 = st.columns(3)
+        if c1.button(f"⚖️ Score {len(due)} matured call(s)", key=f"{k}_due", disabled=not due):
+            res = _sj.resolve_due()
+            st.toast(f"Scored {len(res['resolved'])}"
+                     + (f"; no price for {', '.join(res['no_price'])}" if res["no_price"] else ""))
+            _sj_rerun()
+        sel_open = [i for i in sel if not next(r for r in view if r["id"] == i).get("resolved_ts")]
+        if c2.button(f"Score {len(sel_open)} selected now", key=f"{k}_now",
+                     disabled=not sel_open,
+                     help="Mark-to-market before the horizon ends. Counts toward hit-rates, "
+                          "so use sparingly — early scoring rewards noise."):
+            _sj.resolve_due(ids=sel_open)
+            _sj_rerun()
+        if c3.button(f"🗑 Delete {len(sel)} selected", key=f"{k}_del", disabled=not sel):
+            for i in sel:
+                _sj.delete_signal(i)
+            _sj_rerun()
+
+    # 3) what's working — hit-rate by call type
+    bt = s.get("by_type") or {}
+    if bt:
+        st.markdown("**By call type** (scored calls only)")
+        st.dataframe(_pd.DataFrame([{
+            "Call": t.upper(), "Scored": v["count"], "Avg move": v["avg_outcome_pct"],
+            "Hit-rate": (v["accuracy"] or 0) / 100 if v["accuracy"] is not None else None}
+            for t, v in bt.items()]), hide_index=True, width="stretch",
+            column_config={"Avg move": st.column_config.NumberColumn(format="%+.1f%%"),
+                           "Hit-rate": st.column_config.ProgressColumn(
+                               min_value=0.0, max_value=1.0, format="percent")})
+    st.caption("Scoring is arithmetic: add/buy is right if the price rose over the horizon; "
+               "exit/trim is right if it fell. HOLD is logged but not scored. Decision-support only.")
+
+
 def render_portfolio_cockpit():
     """Portfolio-level landing view — the cockpit. Built ONLY on cheap layers
     (regime triggers, bucket map, supply-graph clusters, signal-journal, and
@@ -4412,55 +4800,12 @@ def render_portfolio_cockpit():
     # ── 3) CONCENTRATION CLUSTERS — correlated bets in the book ─────────────
     st.divider()
     st.markdown("##### 🔗 Concentration Clusters")
-    try:
-        import supply_graph as _sg
-        bookset = set(book)
-        seen_pairs = set()
-        clusters = []
-        for tk in book:
-            n = _sg.neighbors(tk)
-            if not n.get("in_graph"):
-                continue
-            held_nb = sorted({x["ticker"] for grp in ("suppliers", "customers", "competitors")
-                              for x in (n.get(grp) or []) if x["ticker"] in bookset and x["ticker"] != tk})
-            for nb in held_nb:
-                key = tuple(sorted((tk, nb)))
-                if key in seen_pairs:
-                    continue
-                seen_pairs.add(key)
-                # arena label from competitor edge if present
-                arena = next((x.get("arena") for x in (n.get("competitors") or []) if x["ticker"] == nb), None)
-                clusters.append((tk, nb, arena))
-        if clusters:
-            st.caption("Pairs of holdings linked in the supply-chain graph — a shock to one "
-                       "reads through to the other. These are your correlated bets:")
-            for a, b_, arena in clusters:
-                st.markdown(
-                    f"<div style='background:#FFA7260f;border-left:3px solid #FFA726;"
-                    f"border-radius:0 6px 6px 0;padding:0.35rem 0.7rem;margin-bottom:0.25rem;"
-                    f"color:#ddd;font-size:0.82rem'>🔗 <b>{a}</b> ↔ <b>{b_}</b>"
-                    + (f" <span style='color:#b2b8be'>· {arena}</span>" if arena else "") + "</div>",
-                    unsafe_allow_html=True)
-        else:
-            st.caption("No two holdings are directly linked in the supply-chain graph "
-                       "(coverage is curated — absence isn't proof of independence).")
-    except Exception as exc:
-        st.caption(f"Cluster map unavailable: {exc}")
+    _render_concentration_clusters(tuple(book))
 
     # ── 4) SIGNAL JOURNAL — realised discipline ─────────────────────────────
     st.divider()
     st.markdown("##### 📓 Signal Journal")
-    try:
-        import signal_journal as _sj
-        s = _sj.get_signal_stats()
-        jc = st.columns(4)
-        jc[0].metric("Total", s.get("total_signals", 0))
-        jc[1].metric("Resolved", s.get("resolved", 0))
-        jc[2].metric("Open", s.get("unresolved", 0))
-        _acc = s.get("sell_accuracy")
-        jc[3].metric("Sell accuracy", f"{_acc:.0f}%" if _acc is not None else "—")
-    except Exception as exc:
-        st.caption(f"Signal journal unavailable: {exc}")
+    _render_signal_journal(tuple(book))
 
     st.caption("Cockpit uses fast layers only (live prices + local state). "
                "For full fundamentals/DCF/quality on a name, enter it in the sidebar and Analyze.")
@@ -4582,26 +4927,12 @@ def _render_advanced_signals_tab(ticker: str):
     # 4) Signal journal — realised accuracy of past alerts
     st.divider()
     st.markdown("##### 📓 Signal Journal — realised accuracy")
-    try:
-        import signal_journal as _sj
-        s = _sj.get_signal_stats()
-        jc = st.columns(4)
-        jc[0].metric("Total signals", s.get("total_signals", 0))
-        jc[1].metric("Resolved", s.get("resolved", 0))
-        jc[2].metric("Unresolved", s.get("unresolved", 0))
-        _acc = s.get("sell_accuracy")
-        jc[3].metric("Sell accuracy", f"{_acc:.0f}%" if _acc is not None else "—",
-                     help="Share of SELL/exit signals that avoided a subsequent adverse move.")
-        by_type = s.get("by_type") or {}
-        if by_type:
-            st.caption("By signal type: " + " · ".join(
-                f"**{k}** (n={v.get('count')}, avg {v.get('avg_outcome_pct'):+.1f}%)"
-                for k, v in by_type.items()))
-        else:
-            st.caption("No resolved outcomes yet — accuracy populates as signals mature "
-                       "(this is portfolio-wide journal state, not per-stock).")
-    except Exception as exc:
-        st.caption(f"Signal journal unavailable: {exc}")
+    st.caption("Hit-rates are portfolio-wide; the table starts filtered to "
+               f"{ticker.upper()}.")
+    _book = [t.strip().upper() for t in os.getenv("PORTFOLIO_TICKERS", "").split(",") if t.strip()]
+    if ticker.upper() not in _book:
+        _book.append(ticker.upper())
+    _render_signal_journal(tuple(_book), focus=ticker.upper(), k="sj_adv")
 
 
 def _render_intelligence_tab(ticker: str):
@@ -4964,6 +5295,11 @@ if analyze_btn:
                     file_name=f"{ticker}_analysis_{date.today().isoformat()}.pdf",
                     mime="application/pdf",
                 )
+            except ModuleNotFoundError as e:
+                if e.name == "pdf_export":
+                    st.error("PDF export is unavailable: the pdf_export module has not been built.")
+                else:
+                    st.error("Install reportlab: `pip install reportlab`")
             except ImportError:
                 st.error("Install reportlab: `pip install reportlab`")
             except Exception as e:

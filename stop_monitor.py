@@ -53,12 +53,15 @@ import yfinance as yf
 
 from position_manager import (
     PositionManager, ExitSignal, StopType,
-    get_open_positions, save_position, PositionRecord, log_event,
+    get_open_positions, set_stop, log_event,
 )
 from news_sentiment import NewsSentimentAnalyzer
 try:
     from earnings_alerts import get_upcoming_calendar
-except Exception:
+except Exception as exc:
+    import logging
+    logging.getLogger("stop_monitor").warning(
+        "earnings_alerts not built: earnings calendar disabled (%s)", exc)
     get_upcoming_calendar = None
 try:
     from signal_journal import log_signal
@@ -126,12 +129,22 @@ def _terminal_notifier_bin() -> "str | None":
     return None
 
 
+_OSASCRIPT_NOTIFY = (
+    'on run argv\n'
+    '    display notification (item 1 of argv) with title (item 2 of argv) sound name "Glass"\n'
+    'end run'
+)
+
+
 def send_macos_notification(alert: Alert) -> None:
     """Send a clickable macOS notification.
 
     Uses terminal-notifier when available so the banner opens a Yahoo Finance
     quote for the ticker on click; plain osascript banners have no click action.
+    Arguments are passed via argv (never string-interpolated into AppleScript).
     """
+    from urllib.parse import quote
+
     title = f"[{alert.level.value}] {alert.ticker}: {alert.category}"
     body = f"{alert.title}\n{alert.detail[:200]}"
     tn = _terminal_notifier_bin()
@@ -139,14 +152,13 @@ def send_macos_notification(alert: Alert) -> None:
         if tn:
             subprocess.run(
                 [tn, "-title", title, "-message", body[:400],
-                 "-open", f"https://finance.yahoo.com/quote/{alert.ticker}",
+                 "-open", f"https://finance.yahoo.com/quote/{quote(str(alert.ticker), safe='')}",
                  "-sound", "Glass", "-group", f"stopmon-{alert.ticker}"],
                 capture_output=True, timeout=5,
             )
         else:
             subprocess.run(
-                ["osascript", "-e",
-                 f'display notification "{body}" with title "{title}" sound name "Glass"'],
+                ["osascript", "-e", _OSASCRIPT_NOTIFY, "--", body[:400], title],
                 capture_output=True, timeout=5,
             )
     except Exception as e:
@@ -218,7 +230,7 @@ def monitor_stops(positions: list[dict]) -> list[Alert]:
         quantity = pos.get("quantity", 1)
         target_price = None
         entry_score = pos.get("entry_score")
-        current_stop = None
+        current_stop = pos.get("current_stop")  # plan stop, written by ibkr_sync / trade_plan
 
         if pos.get("thesis"):
             thesis = pos["thesis"] if isinstance(pos["thesis"], dict) else {}
@@ -227,7 +239,7 @@ def monitor_stops(positions: list[dict]) -> list[Alert]:
         highest_override = None
         if pos.get("stop_state"):
             ss = pos["stop_state"] if isinstance(pos["stop_state"], dict) else {}
-            current_stop = ss.get("current_trailing_stop")
+            current_stop = ss.get("current_trailing_stop") or current_stop
             highest_override = ss.get("highest_price_since_entry")
 
         try:
@@ -265,25 +277,9 @@ def monitor_stops(positions: list[dict]) -> list[Alert]:
                     action="TIGHTEN_STOP",
                 ))
 
-            # Update position's stop state in DB
+            # Persist a raised stop on the position; stops only move up (p60)
             if evaluation.new_stop_price and evaluation.new_stop_price > (current_stop or 0):
-                pos_record = PositionRecord(
-                    ticker=ticker,
-                    entry_price=entry_price,
-                    entry_date=entry_date,
-                    quantity=quantity,
-                    thesis=pos.get("thesis") or {},
-                    stop_state={
-                        "current_trailing_stop": evaluation.new_stop_price,
-                        "highest_price_since_entry": evaluation.stop_state.get("highest_price_since_entry", 0),
-                        "stop_type": "atr_trailing",
-                        "last_updated": date.today().isoformat(),
-                    },
-                    entry_score=entry_score,
-                    last_eval_date=date.today().isoformat(),
-                    last_eval_score=evaluation.current_score,
-                )
-                save_position(pos_record)
+                set_stop(ticker, evaluation.new_stop_price)
 
         except Exception as e:
             logger.error("Stop evaluation failed for %s: %s", ticker, e)
@@ -305,13 +301,19 @@ def monitor_news(positions: list[dict]) -> list[Alert]:
 
             bearish_count = getattr(result, "bearish_count", 0)
             bullish_count = getattr(result, "bullish_count", 0)
-            net_score = getattr(result, "overall_score", 0)
+            net_score = getattr(result, "overall_sentiment", None)
+            if net_score is None:
+                net_score = getattr(result, "overall_score", 0.0) or 0.0
 
             # Alert on strong bearish news flow
             if bearish_count >= 4 and net_score < -0.3:
-                headlines = getattr(result, "headlines", [])
-                top_bearish = [h for h in headlines if getattr(h, "sentiment", "") == "bearish"][:3]
-                detail_lines = [getattr(h, "title", str(h))[:100] for h in top_bearish]
+                articles = getattr(result, "articles", None) or getattr(result, "headlines", [])
+                top_bearish = [
+                    a for a in articles
+                    if "bearish" in str(getattr(a, "sentiment_label", getattr(a, "sentiment", ""))).lower()
+                    or (getattr(a, "sentiment_score", 0) or 0) < -0.1
+                ][:3]
+                detail_lines = [getattr(a, "title", str(a))[:100] for a in top_bearish]
 
                 alerts.append(Alert(
                     ticker=ticker,
@@ -537,6 +539,67 @@ def monitor_correlation_contagion(positions: list[dict], triggered_tickers: list
     return alerts
 
 
+def monitor_commodity_macro(macro: Optional[dict] = None) -> list[Alert]:
+    """Evaluate commodity macro signals for portfolio-level headwinds.
+
+    Reads the schema returned by commodities_signals.get_all_commodity_signals():
+        {"commodities": {"crude_oil_wti": {"price", "change_1m_pct", "change_3m_pct", "trend"}, ...},
+         "macro_notes": [...]}
+    Also remains compatible with a legacy {"regime": "MACRO_HEADWIND", ...} dict.
+    """
+    if macro is None:
+        from commodities_signals import get_all_commodity_signals
+        macro = get_all_commodity_signals()
+    if not isinstance(macro, dict):
+        return []
+
+    if macro.get("regime") == "MACRO_HEADWIND":
+        score = macro.get("composite_score", 0.0)
+        return [Alert(
+            ticker="PORTFOLIO",
+            level=AlertLevel.HIGH,
+            category="macro_regime",
+            title=f"Macro headwind detected (score: {score:.2f})",
+            detail="; ".join(macro.get("equity_implications", [])[:3]),
+            action="TIGHTEN_STOPS",
+        )]
+
+    commodities = macro.get("commodities") or {}
+    notes = list(macro.get("macro_notes") or [])
+
+    oil = commodities.get("crude_oil_wti") or {}
+    brent = commodities.get("brent") or {}
+    copper = commodities.get("copper") or {}
+    gold = commodities.get("gold") or {}
+
+    oil_1m = oil.get("change_1m_pct")
+    brent_1m = brent.get("change_1m_pct")
+    copper_1m = copper.get("change_1m_pct")
+    gold_trend = gold.get("trend")
+
+    triggers: list[str] = []
+    if isinstance(oil_1m, (int, float)) and oil_1m > 8.0:
+        triggers.append(f"WTI crude {oil_1m:+.1f}%/1m")
+    elif isinstance(brent_1m, (int, float)) and brent_1m > 8.0:
+        triggers.append(f"Brent crude {brent_1m:+.1f}%/1m")
+
+    if isinstance(copper_1m, (int, float)) and copper_1m < -8.0 and gold_trend == "uptrend":
+        triggers.append(f"Copper {copper_1m:+.1f}%/1m with Gold in uptrend (growth/haven headwind)")
+
+    if not triggers:
+        return []
+
+    detail_parts = triggers + [n for n in notes if n not in triggers]
+    return [Alert(
+        ticker="PORTFOLIO",
+        level=AlertLevel.HIGH,
+        category="macro_regime",
+        title=f"Commodity macro headwind: {', '.join(triggers)}",
+        detail="; ".join(detail_parts[:3]),
+        action="TIGHTEN_STOPS",
+    )]
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
@@ -550,7 +613,8 @@ def run_full_scan(positions: list[dict] = None) -> list[Alert]:
         # Fallback: use the hardcoded portfolio from forensic_batch.py
         try:
             from forensic_batch import TICKERS, HOLDINGS
-        except Exception:
+        except Exception as exc:
+            logger.warning("forensic_batch not built: no holdings fallback, nothing to scan (%s)", exc)
             TICKERS, HOLDINGS = [], {}
         positions = []
         for t in HOLDINGS:
@@ -602,17 +666,7 @@ def run_full_scan(positions: list[dict] = None) -> list[Alert]:
     # Phase 6: Commodity macro overlay
     logger.info("Phase 6: Checking commodity signals...")
     try:
-        from commodities_signals import get_all_commodity_signals
-        macro = get_all_commodity_signals()
-        if macro.get("regime") == "MACRO_HEADWIND":
-            all_alerts.append(Alert(
-                ticker="PORTFOLIO",
-                level=AlertLevel.HIGH,
-                category="macro_regime",
-                title=f"Macro headwind detected (score: {macro['composite_score']:.2f})",
-                detail="; ".join(macro.get("equity_implications", [])[:3]),
-                action="TIGHTEN_STOPS",
-            ))
+        all_alerts.extend(monitor_commodity_macro())
     except Exception as e:
         logger.debug("Commodity signals failed: %s", e)
 

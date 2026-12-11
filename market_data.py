@@ -91,6 +91,10 @@ def _edgar_fundamentals(ticker: str) -> dict[str, Any]:
     try:
         import edgar_provider
         return edgar_provider.get_fundamentals(ticker)
+    except ModuleNotFoundError as exc:
+        logger.warning("edgar_provider not built: SEC EDGAR fundamentals unavailable for %s (%s)",
+                       ticker, exc)
+        return {}
     except Exception as exc:
         logger.debug("EDGAR adapter failed for %s: %s", ticker, exc)
         return {}

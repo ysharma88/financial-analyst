@@ -101,17 +101,22 @@ def _gather(ticker: str, account_size: float) -> dict[str, Any]:
         layers["options"] = None
         coverage["options"] = {"ok": False, "error": "insufficient price history"}
     # 9. corporate governance & red flags (ISS scores, insider, comp, short interest)
+    insider_purchases = f.get_insider_purchases()
     record("governance", "governance",
            lambda: _governance(info, f.get_company_officers(), f.get_earnings_history(),
-                               f.get_governance_scores(), f.get_insider_purchases()))
+                               f.get_governance_scores(), insider_purchases))
     # 10. ownership flow — insider (Form 4 open-market) + institutional (13F) positioning
-    record("ownership", "ownership", lambda: _ownership(ticker))
+    price_now = f.get_current_price() or 0.0
+    record("ownership", "ownership",
+           lambda: _ownership(ticker, info=info, insider_purchases=insider_purchases,
+                              institutional_holders=f.get_institutional_holders(),
+                              price=price_now))
     # 11. earnings-call transcript NLP — management tone, guidance quality, Q&A evasiveness
     record("transcript", "transcript", lambda: _transcript(ticker))
 
     return {
         "ticker": ticker.upper(), "company": company, "sector": sector,
-        "industry": industry, "price": f.get_current_price() or 0.0,
+        "industry": industry, "price": price_now,
         "layers": layers, "coverage": coverage,
     }
 
@@ -130,12 +135,20 @@ def _earnings_quality(info, inc, bs, cf, earnings_history) -> dict:
     from earnings_quality import EarningsQualityAnalyzer
     r = EarningsQualityAnalyzer().analyze(info=info, income_stmt=inc, balance_sheet=bs,
                                           cashflow=cf, earnings_history=earnings_history)
+    parts = [
+        f"Sloan: {r.sloan_signal}" if r.sloan_signal and r.sloan_signal != "—" else None,
+        f"FCF conversion: {r.fcf_conversion_signal}" if r.fcf_conversion_signal and r.fcf_conversion_signal != "—" else None,
+        f"SBC: {r.sbc_signal}" if r.sbc_signal and r.sbc_signal != "—" else None,
+    ]
+    summary = getattr(r, "summary", None) or ("; ".join(p for p in parts if p) or r.signal)
     return {
         "overall_score": r.overall_score, "signal": r.signal,
         "fcf_conversion_rate": r.fcf_conversion_rate, "fcf_conversion_signal": r.fcf_conversion_signal,
         "sloan_accruals_ratio": r.sloan_accruals_ratio, "sloan_signal": r.sloan_signal,
-        "sbc_pct_revenue": r.sbc_pct_revenue, "dilution_rate_yoy": r.dilution_rate_yoy,
-        "quality_flags": r.quality_flags, "summary": r.summary,
+        "sbc_pct_fcf": r.sbc_pct_fcf, "sbc_signal": r.sbc_signal,
+        "dilution_signal": r.dilution_signal,
+        "avg_surprise_pct": r.avg_surprise_pct, "surprise_trend": r.surprise_trend,
+        "quality_flags": r.quality_flags, "summary": summary,
     }
 
 
@@ -144,12 +157,26 @@ def _forensic(ticker, quality) -> dict:
     r = forensic_nlp.cached_analyze(ticker, quality_scores=quality)
     out: dict[str, Any] = {"error": r.error}
     if r.verdict:
-        out.update({"verdict": r.verdict.verdict, "confidence": r.verdict.confidence,
-                    "flags": r.verdict.flags, "summary": r.verdict.summary})
-    if r.lm:
-        out["lm"] = {"uncertainty": r.lm.uncertainty_ratio, "litigious": r.lm.litigious_ratio,
-                     "sentiment_net": r.lm.sentiment_net,
-                     "deception_phrases": r.lm.deception_phrases_found[:3]}
+        out.update({
+            "verdict": r.verdict.verdict,
+            "score": r.verdict.score,
+            "confidence": getattr(r.verdict, "confidence", f"{r.verdict.score:.0f}/100"),
+            "flags": r.verdict.flags,
+            "summary": r.verdict.summary,
+        })
+    lm = getattr(r, "lm", None) or (r.verdict.lm_scores if r.verdict else None)
+    if lm:
+        pos = getattr(lm, "positive_ratio", 0.0) or 0.0
+        neg = getattr(lm, "negative_ratio", 0.0) or 0.0
+        out["lm"] = {
+            "uncertainty": lm.uncertainty_ratio,
+            "litigious": lm.litigious_ratio,
+            "negative": neg,
+            "positive": pos,
+            "hedging": getattr(lm, "hedging_ratio", 0.0),
+            "sentiment_net": getattr(lm, "sentiment_net", round(pos - neg, 4)),
+            "deception_phrases": list(getattr(lm, "deception_phrases_found", []) or [])[:3],
+        }
     if r.filing:
         out["filing"] = {"form": r.filing.form_type, "filed": r.filing.filed_date}
     if r.ai_analysis:
@@ -178,14 +205,36 @@ def _sentiment(ticker, company) -> dict:
 
 def _technical(hist) -> dict:
     from technical_analysis import TechnicalAnalyzer
-    r = TechnicalAnalyzer().analyze(hist)
+    ta = TechnicalAnalyzer()
+    r = ta.analyze(hist)
     sr = [{"price": lvl.price, "kind": lvl.kind, "strength": lvl.strength}
           for lvl in (r.support_resistance or [])[:4]]
-    return {"signal": r.signal, "overall_score": round(r.overall_score, 3),
-            "summary": r.summary, "support_resistance": sr,
-            "indicators": {k: r.indicators.get(k) for k in
-                           ("RSI", "MACD", "ADX", "SMA_50", "SMA_200", "ATR")
-                           if isinstance(r.indicators, dict) and k in r.indicators}}
+    score = round(r.overall_score, 3)
+    signal = getattr(r, "signal", None) or (
+        "BUY" if score >= 0.25 else "SELL" if score <= -0.25 else "HOLD"
+    )
+    indicators: dict[str, Any] = {}
+    close = ta._close(hist)
+    if close is not None:
+        rsi = ta._rsi(close)
+        if rsi is not None:
+            indicators["RSI"] = round(rsi, 2)
+        macd = ta._macd_hist(close)
+        if macd is not None:
+            indicators["MACD"] = round(macd, 4)
+        if len(close) >= 50:
+            indicators["SMA_50"] = round(float(close.rolling(50).mean().iloc[-1]), 2)
+        if len(close) >= 200:
+            indicators["SMA_200"] = round(float(close.rolling(200).mean().iloc[-1]), 2)
+    return {
+        "signal": signal,
+        "trend": r.trend,
+        "overall_score": score,
+        "summary": getattr(r, "summary", None) or r.detail,
+        "support_resistance": sr,
+        "indicators": indicators,
+        "components": r.components,
+    }
 
 
 def _options(ticker, hist) -> dict:
@@ -202,15 +251,50 @@ def _options(ticker, hist) -> dict:
 
 def _governance(info, officers, earnings_history, gov_scores, insider_purchases) -> dict:
     from governance_redflags import GovernanceAnalyzer
+    info = info or {}
     r = GovernanceAnalyzer().analyze(
         info=info, company_officers=officers, earnings_history=earnings_history,
         governance_scores=gov_scores, insider_purchases=insider_purchases)
-    top = [{"category": f.category, "title": f.title, "severity": f.severity}
-           for f in (r.red_flags or []) if f.severity in ("CRITICAL", "HIGH", "MEDIUM")][:5]
-    return {"risk_score": r.risk_score, "risk_level": r.overall_risk_level,
-            "summary": r.summary, "insider_ownership_pct": r.insider_ownership_pct,
-            "shares_short_pct": r.shares_short_pct, "mgmt_pay_pct": r.mgmt_pay_pct,
-            "red_flags": top}
+    default_sev = ("CRITICAL" if str(r.overall_risk_level).upper() in ("CRITICAL", "SEVERE")
+                   else "HIGH" if str(r.overall_risk_level).upper() in ("HIGH", "ELEVATED")
+                   else "MEDIUM")
+    top = []
+    for f in (r.red_flags or []):
+        if isinstance(f, str):
+            top.append({"category": "governance", "title": f, "severity": default_sev})
+        else:
+            sev = getattr(f, "severity", default_sev)
+            if sev in ("CRITICAL", "HIGH", "MEDIUM"):
+                top.append({"category": getattr(f, "category", "governance"),
+                            "title": getattr(f, "title", str(f)), "severity": sev})
+    top = top[:5]
+
+    def _pct(val):
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return round(val * 100, 2) if val <= 1.0 else round(float(val), 2)
+        return None
+
+    insider_pct = getattr(r, "insider_ownership_pct", None)
+    if insider_pct is None:
+        insider_pct = _pct(info.get("heldPercentInsiders"))
+    short_pct = getattr(r, "shares_short_pct", None)
+    if short_pct is None:
+        short_pct = _pct(info.get("shortPercentOfFloat"))
+    summary = getattr(r, "summary", None) or (
+        f"Risk {r.overall_risk_level} ({r.risk_score}/100)"
+        + (f" — {len(top)} flag(s)" if top else " — no material flags")
+    )
+    return {
+        "risk_score": r.risk_score,
+        "risk_level": r.overall_risk_level,
+        "summary": summary,
+        "insider_ownership_pct": insider_pct,
+        "shares_short_pct": short_pct,
+        "mgmt_pay_pct": getattr(r, "mgmt_pay_pct", None),
+        "red_flags": top,
+        "positives": list(getattr(r, "positives", []) or []),
+        "context": list(getattr(r, "context", []) or []),
+    }
 
 
 def _transcript(ticker) -> dict:
@@ -231,19 +315,82 @@ def _transcript(ticker) -> dict:
             "tone_shift": r.get("tone_shift")}
 
 
-def _ownership(ticker) -> dict:
-    import ownership_flow
-    r = ownership_flow.ownership_signal(ticker, lookback_days=180)
-    ins = r.get("insider") or {}
-    inst = r.get("institutional") or {}
-    return {"summary": r.get("summary"),
-            "insider_signal": ins.get("signal"),
-            "open_market_buys": ins.get("open_market_buys"),
-            "open_market_sells": ins.get("open_market_sells"),
-            "insider_net_usd": ins.get("net_value_usd"),
-            "notable": ins.get("notable", [])[:3],
-            "institutional_ownership_pct": inst.get("institutional_ownership_pct"),
-            "top_holders": [h.get("holder") for h in (inst.get("top_holders") or [])[:3]]}
+def _ownership(ticker, info=None, insider_purchases=None,
+               institutional_holders=None, price: float = 0.0) -> dict:
+    try:
+        import ownership_flow
+        r = ownership_flow.ownership_signal(ticker, lookback_days=180)
+        ins = r.get("insider") or {}
+        inst = r.get("institutional") or {}
+        return {"summary": r.get("summary"),
+                "insider_signal": ins.get("signal"),
+                "open_market_buys": ins.get("open_market_buys"),
+                "open_market_sells": ins.get("open_market_sells"),
+                "insider_net_usd": ins.get("net_value_usd"),
+                "notable": ins.get("notable", [])[:3],
+                "institutional_ownership_pct": inst.get("institutional_ownership_pct"),
+                "top_holders": [h.get("holder") for h in (inst.get("top_holders") or [])[:3]]}
+    except ModuleNotFoundError as exc:
+        logger.warning("ownership_flow not built: using yfinance-derived ownership (%s)", exc)
+
+    # Fallback when optional ownership_flow module is absent: derive the same
+    # schema from yfinance info, insider_purchases, and institutional_holders.
+    info = info or {}
+    buys = sells = None
+    net_shares = None
+    if insider_purchases is not None and hasattr(insider_purchases, "columns") and len(insider_purchases) > 0:
+        label_col = insider_purchases.columns[0]
+        def _extract_row(prefix: str, col: str):
+            if col not in insider_purchases.columns:
+                return None
+            rows = insider_purchases[insider_purchases[label_col].astype(str).str.startswith(prefix)]
+            if len(rows) == 0:
+                return None
+            try:
+                v = rows[col].iloc[0]
+                return float(v) if v == v else None  # NaN check
+            except (TypeError, ValueError):
+                return None
+
+        b_trans = _extract_row("Purchases", "Trans")
+        s_trans = _extract_row("Sales", "Trans")
+        buys = int(b_trans) if b_trans is not None else None
+        sells = int(s_trans) if s_trans is not None else None
+        net_shares = _extract_row("Net Shares Purchased", "Shares")
+
+    net_usd = round(net_shares * price, 2) if (net_shares is not None and price) else None
+    if net_shares is not None:
+        insider_signal = ("Net Buying" if net_shares > 0 else
+                          "Net Selling" if net_shares < 0 else "Neutral")
+    else:
+        insider_signal = None
+
+    inst_pct = info.get("heldPercentInstitutions")
+    if isinstance(inst_pct, (int, float)) and not isinstance(inst_pct, bool):
+        inst_pct = round(inst_pct * 100, 1) if inst_pct <= 1.0 else round(float(inst_pct), 1)
+    else:
+        inst_pct = None
+
+    top_holders: list[str] = []
+    if institutional_holders is not None and hasattr(institutional_holders, "columns") and len(institutional_holders) > 0:
+        holder_col = "Holder" if "Holder" in institutional_holders.columns else institutional_holders.columns[0]
+        top_holders = [str(h) for h in institutional_holders[holder_col].dropna().head(3).tolist()]
+
+    parts = []
+    if insider_signal:
+        parts.append(f"Insider {insider_signal}")
+    if inst_pct is not None:
+        parts.append(f"Institutional {inst_pct:.1f}%")
+    return {
+        "summary": "; ".join(parts) if parts else "Ownership data unavailable",
+        "insider_signal": insider_signal,
+        "open_market_buys": buys,
+        "open_market_sells": sells,
+        "insider_net_usd": net_usd,
+        "notable": [],
+        "institutional_ownership_pct": inst_pct,
+        "top_holders": top_holders,
+    }
 
 
 # ── sector KPI map — the 'BI <industry>' curation seed ─────────────────────────
@@ -359,8 +506,11 @@ def _template_note(bundle: dict) -> dict:
     if q.get("beneish_flag"):
         bear.append("Beneish M-Score flags possible earnings manipulation")
     if eq.get("signal"):
-        (bull if "GOOD" in str(eq["signal"]).upper() or "HIGH" in str(eq["signal"]).upper()
-         else bear).append(f"Earnings quality: {eq['signal']} — {eq.get('summary','')[:120]}")
+        _eq_sig = str(eq["signal"]).upper()
+        if any(w in _eq_sig for w in ("GOOD", "HIGH", "BULLISH")):
+            bull.append(f"Earnings quality: {eq['signal']} — {eq.get('summary','')[:120]}")
+        elif any(w in _eq_sig for w in ("POOR", "LOW", "BEARISH")):
+            bear.append(f"Earnings quality: {eq['signal']} — {eq.get('summary','')[:120]}")
     if snt.get("sentiment_label"):
         (bull if snt.get("overall_sentiment", 0) > 0 else bear).append(
             f"News sentiment {snt['sentiment_label']} ({snt.get('bullish',0)}↑/{snt.get('bearish',0)}↓)")
@@ -374,7 +524,7 @@ def _template_note(bundle: dict) -> dict:
             bull.append(f"Technical signal {tech['signal']} (score {_ts})")
         elif _ts < -0.2:
             bear.append(f"Technical signal {tech['signal']} (score {_ts})")
-    if gov.get("risk_level") in ("HIGH", "CRITICAL"):
+    if str(gov.get("risk_level", "")).upper() in ("HIGH", "CRITICAL", "ELEVATED", "SEVERE"):
         bear.append(f"Governance risk {gov['risk_level']} ({gov.get('risk_score')}/100) — "
                     f"{(gov.get('red_flags') or [{}])[0].get('title','see flags')}")
     own = L.get("ownership") or {}
@@ -523,7 +673,7 @@ def generate_note(ticker: str, account_size: float = 100_000.0,
     # narrative so the writer can LEAD with the sharpest tension.
     try:
         import contradiction
-        bundle["contradiction"] = contradiction.detect(bundle["layers"])
+        bundle["contradiction"] = contradiction.detect(bundle["layers"], price=bundle.get("price"))
     except Exception as exc:
         logger.debug("contradiction meta-layer failed: %s", exc)
         bundle["contradiction"] = None
