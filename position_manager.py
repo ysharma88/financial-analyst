@@ -5,6 +5,7 @@ Rebuilt 2026-09-14 to the mcp_server.py interface:
                    entry_score)              — dataclass
     save_position(pos) -> position_id
     get_open_positions() -> list[dict]
+    upsert_position / close_positions / set_stop  — broker sync (ibkr_sync.py)
     evaluate_exit(ticker, entry_price, entry_date, quantity, target_price,
                   max_hold_days, entry_score, current_stop, account_size) -> dict
     portfolio_scan(positions, account_size) -> list[dict]  (each has ["signal"])
@@ -91,6 +92,60 @@ def get_open_positions() -> list[dict]:
                 d["thesis"] = {}
             out.append(d)
         return out
+    finally:
+        con.close()
+
+
+def upsert_position(ticker: str, quantity: float, entry_price: float, entry_date: str,
+                    thesis: Optional[dict] = None) -> dict:
+    """Broker sync: update the open row for `ticker` (quantity, average cost),
+    or insert one. An existing row keeps its entry_date and thesis."""
+    t = ticker.upper()
+    con = _connect()
+    try:
+        row = con.execute("SELECT id, quantity, entry_price FROM positions "
+                          "WHERE ticker=? AND status='open' ORDER BY id LIMIT 1", (t,)).fetchone()
+        if row:
+            changed = (abs(float(row["quantity"]) - float(quantity)) > 1e-9
+                       or abs(float(row["entry_price"]) - float(entry_price)) > 1e-6)
+            if changed:
+                con.execute("UPDATE positions SET quantity=?, entry_price=? WHERE id=?",
+                            (float(quantity), float(entry_price), row["id"]))
+                con.commit()
+            return {"ticker": t, "id": int(row["id"]), "action": "updated" if changed else "unchanged"}
+        cur = con.execute(
+            "INSERT INTO positions (ticker, entry_price, entry_date, quantity, thesis) VALUES (?,?,?,?,?)",
+            (t, float(entry_price), entry_date, float(quantity), json.dumps(thesis or {})))
+        con.commit()
+        return {"ticker": t, "id": int(cur.lastrowid), "action": "inserted"}
+    finally:
+        con.close()
+
+
+def close_positions(tickers: list[str]) -> list[str]:
+    """Mark open rows closed (broker no longer holds them). Returns tickers closed."""
+    con = _connect()
+    try:
+        done = []
+        for t in tickers:
+            n = con.execute("UPDATE positions SET status='closed' WHERE ticker=? AND status='open'",
+                            (t.upper(),)).rowcount
+            if n:
+                done.append(t.upper())
+        con.commit()
+        return done
+    finally:
+        con.close()
+
+
+def set_stop(ticker: str, stop: Optional[float]) -> bool:
+    """Record the plan stop on the open position (stop_monitor checks it)."""
+    con = _connect()
+    try:
+        n = con.execute("UPDATE positions SET current_stop=? WHERE ticker=? AND status='open'",
+                        (float(stop) if stop is not None else None, ticker.upper())).rowcount
+        con.commit()
+        return bool(n)
     finally:
         con.close()
 

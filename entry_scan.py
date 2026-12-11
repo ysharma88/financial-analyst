@@ -6,7 +6,9 @@ by the cockpit UI (app.py) and the MCP server:
   scan_add_to_book  — CHEAP. Ranks existing holdings by proximity to their
                       PRE-COMMITTED add-zone (from the regime book), using live
                       prices from regime_check(). Flags anything earnings-blocked.
-                      No new heavy calls beyond the earnings gate.
+                      No new heavy calls beyond the earnings gate. Names below
+                      cost or the 50-day are listed as `blocked`, not candidates
+                      (the book never averages down, p82-84).
 
   scan_new_names    — HEAVIER. Runs the sector screener across the sectors the
                       book is exposed to (or explicit sectors), strips out names
@@ -42,7 +44,7 @@ def scan_add_to_book(
     max_dist: drop names whose price is more than this fraction above the top
               of the add-zone (default 15%).
 
-    Returns {book_size, with_add_zone, candidates:[...], reminder}. Each
+    Returns {book_size, with_add_zone, candidates:[...], blocked:[...], reminder}. Each
     candidate: ticker, price, add_lo, add_hi, dist (frac above zone top), tier
     (IN_ZONE/AT_EDGE/APPROACHING), status, earnings_gate.
     """
@@ -61,7 +63,7 @@ def scan_add_to_book(
         triggers = {}
 
     with_zone = 0
-    cands = []
+    cands, blocked = [], []
     for tk in book:
         cfg = triggers.get(tk) or {}
         lo, hi = cfg.get("add_lo"), cfg.get("add_hi")
@@ -73,6 +75,10 @@ def scan_add_to_book(
         if px is None:
             continue
         status = (p.get("status") or "").upper()
+        if status == "ADD_BLOCKED":
+            blocked.append({"ticker": tk, "price": round(px, 2), "cost": p.get("cost"),
+                            "sma50": p.get("sma50"), "reason": p.get("detail", "")})
+            continue
         dist = (px - hi) / hi
         if status in ("IN_ADD_ZONE", "BELOW_ADD_ZONE"):
             rank, tier = 0, "IN_ZONE"
@@ -85,11 +91,11 @@ def scan_add_to_book(
 
         gate = None
         if check_earnings:
+            from trade_plan import check_earnings_proximity
             try:
-                from recommendation_engine import check_earnings_proximity
                 gate = check_earnings_proximity(tk)
-            except Exception:
-                gate = None
+            except Exception as e:  # an unchecked print is still a print
+                gate = {"gate": "CAUTION", "warning": f"earnings check failed ({type(e).__name__})"}
 
         cands.append({
             "ticker": tk,
@@ -108,8 +114,10 @@ def scan_add_to_book(
         "book_size": len(book),
         "with_add_zone": with_zone,
         "candidates": cands,
+        "blocked": blocked,
         "reminder": ("Ranked by proximity to a PRE-DECIDED add-zone. A gate means "
                      "earnings <=7d — the rule is never enter into an unknown print. "
+                     "`blocked` = below cost or the 50-day; the book doesn't add there. "
                      "This flags a plan lining up with price; it is not advice."),
     }
 
@@ -155,7 +163,7 @@ def scan_new_names(
                     "name": s.name,
                     "sector": sec,
                     "score": getattr(s, "composite_score", 0.0),
-                    "price": s.price,
+                    "price": getattr(s, "price", None),
                     "pe_trailing": s.pe_trailing,
                     "roe": s.roe,
                     "analyst_rating": s.analyst_rating,
