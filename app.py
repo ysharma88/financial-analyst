@@ -2428,7 +2428,7 @@ def render_stock_detail(ticker: str, data: dict):
             pass
     timing_ok = (
         tech_result.overall_score >= 0.05 and
-        mom_signal in (None, "BULLISH", "NEUTRAL")
+        mom_signal in (None, "UNKNOWN", "BULLISH", "BULL", "STRONG_BULL", "NEUTRAL")
     )
     timing_label = "FAVORABLE" if timing_ok else "WAIT"
     timing_color = "#00C853" if timing_ok else "#FFA726"
@@ -3319,7 +3319,9 @@ def render_stock_detail(ticker: str, data: dict):
             mom = getattr(te, "momentum", None)
             if mom:
                 mom_signal = getattr(mom, "momentum_signal", "") or ""
-                mom_color = "#00C853" if mom_signal == "BULLISH" else "#FF1744" if mom_signal == "BEARISH" else "#FFD54F"
+                mom_color = ("#00C853" if mom_signal in ("BULLISH", "BULL", "STRONG_BULL")
+                             else "#FF1744" if mom_signal in ("BEARISH", "BEAR", "STRONG_BEAR")
+                             else "#FFD54F")
                 te_c2.markdown(
                     f"<div style='padding:0.8rem;background:{mom_color}11;border:1px solid {mom_color}44;border-radius:8px'>"
                     f"<div style='color:#b2b8be;font-size:0.7rem;text-transform:uppercase'>Momentum (ROC)</div>"
@@ -3330,7 +3332,8 @@ def render_stock_detail(ticker: str, data: dict):
             struct = getattr(te, "structure", None)
             if struct:
                 struct_signal = getattr(struct, "structure_signal", "") or ""
-                struct_color = "#00C853" if struct_signal in ("BULLISH", "NEAR_HIGH") else "#FFA726"
+                struct_color = ("#00C853" if struct_signal in ("BULLISH", "BREAKOUT", "STRONG", "NEAR_HIGH")
+                                else "#FFA726")
                 pct_from_high = getattr(struct, "pct_from_52w_high", None)
                 vs_vwap = getattr(struct, "price_vs_vwap_90d", None)
                 te_c3.markdown(
