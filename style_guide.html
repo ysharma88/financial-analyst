@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Financial Analyst — Style Guide</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+  :root{
+    --bg:#0d0f1a; --surface:#0f111e; --card:rgba(15,17,30,0.8);
+    --border:rgba(255,255,255,0.07); --accent:#667eea;
+    --t1:#fff; --t2:#b2b8be; --t3:#9aa0a6; --t4:#888;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0; background:var(--bg); color:var(--t2);
+    font-family:'Inter',sans-serif; line-height:1.5;
+    padding:48px 40px 80px;
+  }
+  .wrap{max-width:1080px;margin:0 auto;}
+  h1{color:var(--t1);font-weight:700;font-size:2rem;margin:0 0 .2rem;}
+  .sub{color:var(--t3);font-size:.9rem;margin-bottom:2.4rem;}
+  .section{
+    font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.12em;
+    color:#9aa0a6;border-bottom:1px solid rgba(255,255,255,0.06);
+    padding-bottom:.3rem;margin:2.6rem 0 1.1rem;
+  }
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px;}
+  .sw{background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:hidden;}
+  .chip{height:72px;}
+  .meta{padding:8px 10px;}
+  .meta .nm{color:var(--t1);font-size:.78rem;font-weight:600;}
+  .meta .hex{color:var(--t3);font-size:.72rem;font-variant-numeric:tabular-nums;text-transform:uppercase;}
+
+  /* signal scale */
+  .scale{display:flex;border-radius:10px;overflow:hidden;border:1px solid var(--border);}
+  .scale div{flex:1;height:64px;display:flex;align-items:flex-end;justify-content:center;padding-bottom:8px;
+             font-size:.68rem;font-weight:700;letter-spacing:.06em;color:#06121f;text-transform:uppercase;}
+  .scale-hex{display:flex;margin-top:6px;}
+  .scale-hex div{flex:1;text-align:center;font-size:.68rem;color:var(--t3);font-variant-numeric:tabular-nums;}
+
+  /* type specimen */
+  .spec{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:22px 26px;}
+  .spec .row{display:flex;align-items:baseline;gap:16px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.05);}
+  .spec .row:last-child{border-bottom:none;}
+  .spec .tag{color:var(--t4);font-size:.7rem;width:150px;flex-shrink:0;font-variant-numeric:tabular-nums;}
+  .price{font-size:2rem;font-weight:700;color:var(--t1);}
+  .tname{font-size:1.6rem;font-weight:700;color:var(--t1);}
+  .mval{font-size:1.15rem;font-weight:600;color:var(--t1);}
+  .body{font-size:.85rem;}
+  .mlabel{font-size:.72rem;text-transform:uppercase;letter-spacing:.06em;color:#a6acb2;}
+  .shdr{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.12em;color:#9aa0a6;}
+
+  /* accent demo chips */
+  .demo{display:flex;gap:10px;flex-wrap:wrap;align-items:center;}
+  .wl-chip{display:inline-block;padding:.25rem .65rem;background:rgba(102,126,234,.12);
+           border:1px solid rgba(102,126,234,.25);border-radius:20px;color:#9fa8da;font-size:.78rem;}
+  .track{flex:1;min-width:220px;height:6px;background:rgba(255,255,255,.07);border-radius:3px;overflow:hidden;}
+  .track>div{height:100%;width:62%;background:rgba(102,126,234,.6);}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Financial Analyst — Style Guide</h1>
+  <div class="sub">Dark research-terminal theme · Inter · extracted from <code>app.py</code></div>
+
+  <div class="section">Typography — Inter</div>
+  <div class="spec">
+    <div class="row"><span class="tag">Ticker price · 2.0rem/700</span><span class="price">$184.23</span></div>
+    <div class="row"><span class="tag">Ticker name · 1.6rem/700</span><span class="tname">NVIDIA Corp</span></div>
+    <div class="row"><span class="tag">Metric value · 1.15rem/600</span><span class="mval">+12.4%</span></div>
+    <div class="row"><span class="tag">Metric label · 0.72rem</span><span class="mlabel">Market Cap</span></div>
+    <div class="row"><span class="tag">Section header · 0.68rem</span><span class="shdr">Valuation Summary</span></div>
+    <div class="row"><span class="tag">Body / tabs · 0.85rem</span><span class="body">The quick brown fox jumps over the lazy dog — 0123456789</span></div>
+  </div>
+
+  <div class="section">Semantic signal scale</div>
+  <div class="scale">
+    <div style="background:#00C853">Strong Buy</div>
+    <div style="background:#69F0AE">Buy</div>
+    <div style="background:#FFD54F">Hold</div>
+    <div style="background:#FF8A65">Sell</div>
+    <div style="background:#FF1744;color:#fff">Strong Sell</div>
+  </div>
+  <div class="scale-hex">
+    <div>#00C853</div><div>#69F0AE</div><div>#FFD54F</div><div>#FF8A65</div><div>#FF1744</div>
+  </div>
+
+  <div class="section">Base &amp; surface</div>
+  <div class="grid" id="base"></div>
+
+  <div class="section">Text</div>
+  <div class="grid" id="text"></div>
+
+  <div class="section">Accent — #667eea</div>
+  <div class="spec demo">
+    <span class="wl-chip">AAPL</span>
+    <span class="wl-chip">MSFT</span>
+    <span class="wl-chip">NVDA</span>
+    <div class="track"><div></div></div>
+  </div>
+
+  <div class="section">Chart series palette (TICKER_COLORS)</div>
+  <div class="grid" id="series"></div>
+</div>
+
+<script>
+  const base=[["App canvas / sidebar","#0d0f1a"],["Secondary surface","#0f111e"],
+    ["Card","rgba(15,17,30,0.8)"],["Hairline border","rgba(255,255,255,0.07)"],
+    ["Chart bg","rgba(0,0,0,0)"]];
+  const text=[["Heading","#ffffff"],["Body","#b2b8be"],["Secondary","#a6acb2"],
+    ["Secondary alt","#9aa0a6"],["Muted","#888888"],["Track bg","#333333"]];
+  const series=["#667eea","#42A5F5","#26a69a","#FFA726","#AB47BC","#ef5350","#66BB6A",
+    "#FF7043","#5C6BC0","#26C6DA","#FFCA28","#8D6E63","#78909C","#EC407A","#9CCC65"];
+  const sw=(nm,hex)=>`<div class="sw"><div class="chip" style="background:${hex}"></div>
+    <div class="meta"><div class="nm">${nm}</div><div class="hex">${hex}</div></div></div>`;
+  document.getElementById('base').innerHTML=base.map(([n,h])=>sw(n,h)).join('');
+  document.getElementById('text').innerHTML=text.map(([n,h])=>sw(n,h)).join('');
+  document.getElementById('series').innerHTML=series.map((h,i)=>sw('Series '+(i+1),h)).join('');
+</script>
+</body>
+</html>

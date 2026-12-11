@@ -1,0 +1,33 @@
+# What gcloud must never upload to Cloud Build.
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+.streamlit/secrets.toml
+
+# Live data — served from the Cloud Storage bucket, not baked into the image
+cache/
+portfolio/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Local tooling
+.git/
+.gitignore
+.gcloudignore
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+.DS_Store
+.idea/
+.vscode/
+*.icloud

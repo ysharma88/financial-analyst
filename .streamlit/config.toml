@@ -1,0 +1,23 @@
+# Financial Analyst — Streamlit theme
+# Derived from the inline CSS palette in app.py.
+# NOTE: Streamlit's native theme cannot load a Google Font. The "Inter" webfont
+# is still imported via the <style> block in app.py (and applied globally there).
+# `font = "sans serif"` below is the closest native fallback so the chrome
+# Streamlit renders before/around that CSS stays visually consistent.
+
+[theme]
+base = "dark"
+
+# Indigo accent — used for chips, hover borders, progress bars, primary series
+primaryColor = "#667eea"
+
+# App canvas: dark navy (matches the sidebar/report surfaces)
+backgroundColor = "#0d0f1a"
+
+# Cards, inputs, metric containers — a touch lighter than the canvas
+secondaryBackgroundColor = "#0f111e"
+
+# Primary text — cool light grey (headings use #fff via app.py CSS)
+textColor = "#b2b8be"
+
+font = "sans serif"
