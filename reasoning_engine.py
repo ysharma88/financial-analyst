@@ -85,10 +85,25 @@ class ReasoningEngine:
 
         # ---- Fundamental ----------------------------------------------------
         f = getattr(fund_result, "overall_score", 0.0) or 0.0
-        steps.append(ReasoningStep(
-            "Fundamental", _signal(f), f,
-            f"Fundamentals {getattr(fund_result, 'rating', '')}".strip(),
-            "; ".join(f"{k}: {v}" for k, v in (getattr(fund_result, "detail", {}) or {}).items())))
+        f_detail = "; ".join(f"{k}: {v}" for k, v in (getattr(fund_result, "detail", {}) or {}).items())
+        f_head = f"Fundamentals {getattr(fund_result, 'rating', '')}".strip()
+        # Cyclical "P/E trap" guard: at peak margins a low P/E flatters, so damp a
+        # positive score (and a negative one at trough margins). Pass
+        # ci["cycle_read"] to supply a precomputed read, or ci["cycle_adjust"]=False
+        # to skip. Any failure leaves the raw score untouched.
+        if ci.get("cycle_adjust", True) and ticker:
+            try:
+                import cycle_check
+                cread = ci["cycle_read"] if "cycle_read" in ci else cycle_check.assess(ticker)
+                f_adj = cycle_check.adjust_score(f, cread)
+                if cread is not None and f_adj != f:
+                    f_detail = (f"cycle-adjusted {f:+.2f} → {f_adj:+.2f} ({cread.phase}): "
+                                f"{cread.note}; " + f_detail)
+                    f_head += f" · {cread.phase} (cycle-adjusted)"
+                    f = f_adj
+            except Exception:
+                pass
+        steps.append(ReasoningStep("Fundamental", _signal(f), f, f_head, f_detail))
 
         # ---- Technical ------------------------------------------------------
         t = getattr(tech_result, "overall_score", 0.0) or 0.0
