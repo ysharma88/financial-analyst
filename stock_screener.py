@@ -58,6 +58,7 @@ class ScreenRow:
     ticker: str
     name: str = ""
     composite_score: float = 0.0
+    price: Optional[float] = None
     pe_trailing: Optional[float] = None
     roe: Optional[float] = None
     revenue_growth: Optional[float] = None
@@ -107,6 +108,7 @@ class StockScreener:
             rows.append(ScreenRow(
                 ticker=tk, name=info.get("shortName", tk),
                 composite_score=self._score(pe, roe, rg, de),
+                price=info.get("currentPrice") or info.get("regularMarketPrice"),
                 pe_trailing=pe, roe=roe, revenue_growth=rg,
                 debt_to_equity=de, market_cap=mc,
                 analyst_rating=info.get("recommendationKey", "—"),

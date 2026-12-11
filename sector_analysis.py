@@ -12,6 +12,7 @@ Best-effort per ETF; the object always constructs.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -37,6 +38,17 @@ _CYCLE_FAVOR = {
     "Mid-cycle (tightening)": {"Technology", "Energy", "Financials"},
     "Late-cycle": {"Energy", "Materials", "Health Care", "Consumer Staples"},
     "Contraction/Stress": {"Consumer Staples", "Utilities", "Health Care"},
+}
+
+# yfinance sector labels -> canonical GICS names used above. Without this,
+# "Consumer Cyclical" / "Financial Services" / "Healthcare" / "Consumer Defensive" /
+# "Basic Materials" never matched and those stocks got no (or a stale) sector read.
+_YF_SECTOR_ALIASES = {
+    "consumer cyclical": "Consumer Discretionary",
+    "consumer defensive": "Consumer Staples",
+    "financial services": "Financials",
+    "healthcare": "Health Care",
+    "basic materials": "Materials",
 }
 
 
@@ -94,23 +106,31 @@ class SectorAnalyzer:
                             cycle_phase=cycle_phase, rates_rising=rates_rising)
 
     def score_stock_sector(self, sector_result: SectorResult, stock_sector: str) -> SectorResult:
-        """Annotate the result with where THIS stock's sector ranks."""
+        """Return a COPY of the result annotated with where THIS stock's sector ranks.
+
+        The shared rotation result is never mutated: batch callers reuse one
+        sector_result across tickers, and in-place annotation leaked the previous
+        ticker's sector into any stock whose label didn't match.
+        """
         if not sector_result or not sector_result.sectors:
             return sector_result
-        # fuzzy-match the stock's sector label to our canonical names
+        out = dataclasses.replace(sector_result, current_sector=None, cycle_alignment=None)
+        # map yfinance labels to canonical names, then fuzzy-match
         match = None
-        ss = (stock_sector or "").lower()
-        for row in sector_result.sectors:
-            if row["sector"].lower() in ss or ss in row["sector"].lower():
-                match = row
-                break
+        ss = (stock_sector or "").strip().lower()
+        ss = _YF_SECTOR_ALIASES.get(ss, ss).lower()
+        if ss:
+            for row in sector_result.sectors:
+                if row["sector"].lower() in ss or ss in row["sector"].lower():
+                    match = row
+                    break
         if match is None and "tech" in ss:
             match = next((r for r in sector_result.sectors if r["sector"] == "Technology"), None)
         if match:
             rank = sector_result.sectors.index(match) + 1
             n = len(sector_result.sectors)
-            sector_result.current_sector = match["sector"]
-            sector_result.cycle_alignment = (
+            out.current_sector = match["sector"]
+            out.cycle_alignment = (
                 f"#{rank}/{n} in rotation ranking "
                 f"({'favored' if match['cycle_fit'] > 0 else 'neutral/laggard'} this cycle)")
-        return sector_result
+        return out

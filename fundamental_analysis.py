@@ -120,8 +120,10 @@ class FundamentalAnalyzer:
         health_parts = []
         de = d.get("debt_to_equity")
         if de is not None:
-            # yfinance reports D/E as a percent-like number (e.g. 150 = 1.5x)
-            de_ratio = de / 100 if de > 5 else de
+            # fund_data["debt_to_equity"] is yfinance's percent form (150 = 1.5x) —
+            # always. The old "/100 only if > 5" guess read a near-debt-free 3.5 (0.035x)
+            # as 3.5x and scored it -1.
+            de_ratio = de / 100
             health_parts.append(_lin(de_ratio, 2.5, 0.0))
         cr = d.get("current_ratio")
         if cr is not None:
