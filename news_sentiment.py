@@ -186,6 +186,10 @@ class NewsSentimentAnalyzer:
             stock = yf.Ticker(ticker)
             raw_news = stock.news
             if not raw_news:
+                # yfinance's news endpoint intermittently returns [] (seen 2026-10-07
+                # on yfinance 1.5.2) while Yahoo's per-ticker RSS still serves.
+                raw_news = self._rss_fallback(ticker)
+            if not raw_news:
                 result.summary = "No recent news available."
                 return result
         except Exception as e:
@@ -444,6 +448,32 @@ class NewsSentimentAnalyzer:
                 topics.append(topic)
 
         return topics[:4]
+
+    @staticmethod
+    def _rss_fallback(ticker: str, limit: int = 15) -> list[dict]:
+        """Yahoo per-ticker RSS, reshaped to yfinance's {"content": {...}} items so
+        the parsing/scoring path below is unchanged. Returns [] on any failure."""
+        try:
+            import feedparser
+            feed = feedparser.parse(
+                f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker}&region=US&lang=en-US",
+                request_headers={"User-Agent": "Mozilla/5.0"})
+        except Exception as exc:
+            logger.warning("RSS news fallback failed for %s: %s", ticker, exc)
+            return []
+        items = []
+        for e in feed.entries[:limit]:
+            pub = ""
+            if getattr(e, "published_parsed", None):
+                pub = datetime(*e.published_parsed[:6]).isoformat() + "Z"
+            items.append({"content": {
+                "title": re.sub(r"<[^>]+>", "", getattr(e, "title", "")).strip(),
+                "summary": re.sub(r"<[^>]+>", "", getattr(e, "summary", "")).strip()[:500],
+                "pubDate": pub,
+                "provider": {"displayName": "Yahoo Finance RSS"},
+                "canonicalUrl": {"url": getattr(e, "link", "")},
+            }})
+        return items
 
     def _format_date(self, date_str: str) -> str:
         if not date_str:

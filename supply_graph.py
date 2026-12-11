@@ -195,9 +195,12 @@ def _implication(rel: str, direction: str, driver: str) -> dict[str, str]:
             why = ("input-cost read-through: subject raising/cutting price is a cost "
                    "headwind/tailwind for the customer's margins")
         elif driver == "supply":
-            sign = "negative" if up else "positive"
-            why = ("supply read-through: subject constraint/glut gates the customer's "
-                   "ability to ship (allocation) — inverse to the subject's print")
+            # Same sign as the subject: a scarcity miss (negative) starves the
+            # customer of allocation; capacity relief (positive) lets it ship more.
+            # (Was inverted, which contradicted the 'supply' definition above.)
+            sign = "positive" if up else "negative"
+            why = ("supply read-through: the subject's output gates the customer's ability "
+                   "to ship — a constraint at the subject is a constraint for the customer")
         else:
             sign, why = "neutral", "idiosyncratic to the subject; weak read-through downstream"
         return {"sign": sign, "why": why}
