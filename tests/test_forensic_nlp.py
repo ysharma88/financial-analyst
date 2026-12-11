@@ -125,7 +125,19 @@ def test_intelligence_adapter_reads_result():
     print("ok  test_intelligence_adapter_reads_result")
 
 
+def test_edgar_user_agent_uses_configured_contact():
+    import forensic_nlp as fn
+    with mock.patch.dict(os.environ, {"SEC_CONTACT_EMAIL": "ops@example.org"}):
+        ua = fn._edgar_headers()["User-Agent"]
+    assert ua == "FinancialAnalystTool/1.0 (ops@example.org)", ua
+    assert "contact@example.com" not in ua
+    with mock.patch.dict(os.environ, {"SEC_CONTACT_EMAIL": ""}):
+        assert fn._edgar_headers()["User-Agent"] == "FinancialAnalystTool/1.0"
+    print("ok  test_edgar_user_agent_uses_configured_contact")
+
+
 if __name__ == "__main__":
+    test_edgar_user_agent_uses_configured_contact()
     test_score_lm_counts_and_empty()
     test_score_lm_detects_deception_phrase()
     test_analyze_returns_app_shape_without_llm()

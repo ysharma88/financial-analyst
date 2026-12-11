@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import urllib.request
 import urllib.parse
@@ -177,13 +178,27 @@ _EDGAR_SEARCH = "https://efts.sec.gov/LATEST/search-index?q=%22{ticker}%22&dateR
 _EDGAR_SUBMISSIONS = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 _EDGAR_FILING_BASE = "https://www.sec.gov/Archives/edgar/full-index/"
 
-_HEADERS = {"User-Agent": "FinancialAnalystTool/1.0 (educational; contact@example.com)"}
+_warned_no_sec_contact = False
+
+
+def _edgar_headers() -> dict:
+    """SEC fair-access policy asks for a real contact address in the User-Agent.
+    Read from SEC_CONTACT_EMAIL at request time (so .env loading order doesn't matter).
+    Without it, requests use a generic agent that EDGAR may throttle or block."""
+    global _warned_no_sec_contact
+    email = (os.getenv("SEC_CONTACT_EMAIL") or "").strip()
+    if not email and not _warned_no_sec_contact:
+        logger.warning("SEC_CONTACT_EMAIL is not set; EDGAR requests use a generic "
+                       "User-Agent and may be throttled. Add it to .env.")
+        _warned_no_sec_contact = True
+    ua = f"FinancialAnalystTool/1.0 ({email})" if email else "FinancialAnalystTool/1.0"
+    return {"User-Agent": ua}
 
 
 def _edgar_get(url: str, retries: int = 2) -> Optional[bytes]:
     for attempt in range(retries + 1):
         try:
-            req = urllib.request.Request(url, headers=_HEADERS)
+            req = urllib.request.Request(url, headers=_edgar_headers())
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.read()
         except Exception as e:
