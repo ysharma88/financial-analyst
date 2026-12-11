@@ -3943,7 +3943,7 @@ def render_stock_detail(ticker: str, data: dict):
             # Show sentiment sub-signal if available
             _alt_sent = getattr(alt_data, "sentiment", None)
             if _alt_sent:
-                st.caption(f"News sentiment: {getattr(_alt_sent, 'signal', 'N/A')}  "
+                st.caption(f"News sentiment: {getattr(_alt_sent, 'direction', 'N/A')}  "
                            f"(score {getattr(_alt_sent, 'composite_score', 0):+.2f})")
 
             with st.expander("🔭 Alternative Data — 5 Layers", expanded=False):
