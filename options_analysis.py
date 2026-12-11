@@ -2,7 +2,8 @@
 
 Uses yfinance options chains to compute:
 - Implied Volatility (IV) vs 30-day realized volatility
-- IV rank (current IV vs 52-week IV range)
+- IV term-structure rank (current ATM IV vs the next four expiries' ATM IV range).
+  This is NOT a 52-week history: yfinance exposes no historical IV series.
 - Put/Call open interest ratio
 - Put/Call volume ratio
 - Max pain price (where total option holder loss is minimized)
@@ -28,8 +29,9 @@ class OptionsResult:
     avg_iv: Optional[float] = None           # weighted avg IV of ATM options
     realized_vol_30d: Optional[float] = None # 30-day historical vol
     iv_premium: Optional[float] = None       # avg_iv - realized_vol (IV - RV spread)
-    iv_rank: Optional[float] = None          # 0-100: where current IV sits vs 52w range
-    iv_percentile: Optional[float] = None    # % of days past year IV was below current
+    # Term-structure read, NOT a 52-week history (see module docstring).
+    iv_rank: Optional[float] = None          # 0-100: where ATM IV sits in the next-4-expiry IV range
+    iv_percentile: Optional[float] = None    # % of those term-structure IVs at or below the current one
     # Put/Call
     put_call_oi_ratio: Optional[float] = None   # total put OI / total call OI
     put_call_vol_ratio: Optional[float] = None  # total put vol / total call vol
@@ -118,7 +120,8 @@ class OptionsAnalyzer:
             result.max_pain_price = self._compute_max_pain(calls, puts)
             result.chain_summary = self._build_chain_summary(calls, puts, current_price)
 
-        # IV rank: compare to prior expiries (use up to 4 expirations for speed)
+        # IV term-structure rank: compare to the next expiries (up to 4 for speed).
+        # This is a spread across expiries, not a history of this contract's IV.
         if result.avg_iv:
             iv_history = [result.avg_iv]
             for exp in expirations[1:5]:
@@ -291,12 +294,12 @@ class OptionsAnalyzer:
             else:
                 vol_label = "Vol Fairly Priced"
         elif r.iv_rank is not None:
-            # No RV available — fall back to where IV sits in its own recent range,
-            # but label it honestly as a range read, not a rich/cheap edge.
+            # No RV available — fall back to where ATM IV sits across the near expiries,
+            # labelled as a term-structure read, not a rich/cheap edge.
             if r.iv_rank > 70:
-                vol_label = "IV Elevated in Range"
+                vol_label = "IV High vs Term Structure"
             elif r.iv_rank < 30:
-                vol_label = "IV Low in Range"
+                vol_label = "IV Low vs Term Structure"
 
         # 2) Directional lean from Put/Call open interest (secondary tag).
         dir_label = None

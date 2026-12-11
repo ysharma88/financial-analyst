@@ -79,7 +79,7 @@ def test_risk_detail_keeps_acronym_case():
     v = ENGINE.synthesize(company_info={"ticker": ""}, fund_result=_fund(0.5), tech_result=_tech(0.5),
                           risk_profile=_risk(),
                           options_result=NS(error=None, iv_rank=85.0))
-    assert "IV rank" in _step(v, "Risk").detail, _step(v, "Risk").detail
+    assert "IV term rank" in _step(v, "Risk").detail, _step(v, "Risk").detail
     print("ok  test_risk_detail_keeps_acronym_case")
 
 

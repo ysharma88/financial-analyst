@@ -565,7 +565,7 @@ def _template_note(bundle: dict) -> dict:
             return "Options layer unavailable (no listed options or thin chain)."
         bits = [f"Options read: {opt.get('signal','Neutral')}."]
         if opt.get("iv_rank") is not None:
-            bits.append(f"IV rank {opt['iv_rank']:.0f}/100 "
+            bits.append(f"IV term rank {opt['iv_rank']:.0f}/100 "
                         f"({'rich' if opt['iv_rank'] > 60 else 'cheap' if opt['iv_rank'] < 30 else 'mid'}).")
         if opt.get("iv_premium") is not None:
             bits.append(f"IV−RV {opt['iv_premium']:+.2f}.")

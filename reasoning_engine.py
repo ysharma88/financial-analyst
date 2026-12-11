@@ -336,12 +336,12 @@ class ReasoningEngine:
             if iv_rank is not None:
                 if iv_rank > 80:
                     score -= 0.10
-                    parts.append(f"IV rank {iv_rank:.0f}/100 — options pricing extreme uncertainty; poor time to buy")
+                    parts.append(f"IV term rank {iv_rank:.0f}/100 — options pricing extreme uncertainty; poor time to buy")
                 elif iv_rank < 25:
                     score += 0.08
-                    parts.append(f"IV rank {iv_rank:.0f}/100 — options cheap; low fear premium favours entry")
+                    parts.append(f"IV term rank {iv_rank:.0f}/100 — options cheap; low fear premium favours entry")
                 else:
-                    parts.append(f"IV rank {iv_rank:.0f}/100 — options at normal levels")
+                    parts.append(f"IV term rank {iv_rank:.0f}/100 — options at normal levels")
             if pc_oi is not None:
                 if pc_oi > 1.5:
                     score -= 0.08

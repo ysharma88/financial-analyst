@@ -3584,7 +3584,7 @@ def render_stock_detail(ticker: str, data: dict):
             op_r1[1].metric("30d Realized Vol", f"{_rv30*100:.1f}%" if _rv30 is not None else "N/A")
             op_r1[2].metric("IV Premium", f"{_iv_prem*100:+.1f}pp" if _iv_prem is not None else "N/A",
                             help="IV minus realized vol. Positive = options are expensive relative to actual moves — consider selling premium.")
-            op_r1[3].metric("IV Rank", f"{_iv_rank:.0f}" if _iv_rank is not None else "N/A")
+            op_r1[3].metric("IV Term Rank", f"{_iv_rank:.0f}" if _iv_rank is not None else "N/A")
             op_r1[4].metric("Max Pain", f"${_max_pain:.2f}" if _max_pain else "N/A",
                             help="Strike price where the most options contracts expire worthless. Price often gravitates here near expiry.")
             # Row 2: Volume/OI metrics
@@ -5540,7 +5540,7 @@ else:
                 "📐  DCF — 3-stage intrinsic value + sensitivity table<br>"
                 "🏆  Quality — Piotroski F, Altman Z, Beneish M scores<br>"
                 "🏢  Peer Comps — percentile ranks vs sector<br>"
-                "⚙️  Options — IV rank, put/call ratio, max pain<br>"
+                "⚙️  Options — IV term rank, put/call ratio, max pain<br>"
                 "🛡️  Risk — Sharpe, Sortino, Calmar, VaR, drawdown<br>"
                 "🤖  AI — Claude-powered thesis, bull/bear case<br>"
                 "📄  Export — full PDF research report"
