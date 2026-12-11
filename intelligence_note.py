@@ -135,14 +135,21 @@ def _earnings_quality(info, inc, bs, cf, earnings_history) -> dict:
     from earnings_quality import EarningsQualityAnalyzer
     r = EarningsQualityAnalyzer().analyze(info=info, income_stmt=inc, balance_sheet=bs,
                                           cashflow=cf, earnings_history=earnings_history)
+    # The analyzer's headline labels (HIGH QUALITY ... LOW QUALITY) are mapped onto
+    # the Bullish/Neutral/Bearish trio this bundle has always exposed; the raw
+    # label is kept as signal_label.
+    _trio = {"HIGH QUALITY": "Bullish", "ABOVE AVERAGE": "Bullish",
+             "LOW QUALITY": "Bearish", "BELOW AVERAGE": "Bearish"}
+    trio = _trio.get(str(r.signal or "").upper(), "Neutral")
+    _unset = ("—", "N/A", "")
     parts = [
-        f"Sloan: {r.sloan_signal}" if r.sloan_signal and r.sloan_signal != "—" else None,
-        f"FCF conversion: {r.fcf_conversion_signal}" if r.fcf_conversion_signal and r.fcf_conversion_signal != "—" else None,
-        f"SBC: {r.sbc_signal}" if r.sbc_signal and r.sbc_signal != "—" else None,
+        f"Sloan: {r.sloan_signal}" if r.sloan_signal not in _unset else None,
+        f"FCF conversion: {r.fcf_conversion_signal}" if r.fcf_conversion_signal not in _unset else None,
+        f"SBC: {r.sbc_signal}" if r.sbc_signal not in _unset else None,
     ]
     summary = getattr(r, "summary", None) or ("; ".join(p for p in parts if p) or r.signal)
     return {
-        "overall_score": r.overall_score, "signal": r.signal,
+        "overall_score": r.overall_score, "signal": trio, "signal_label": r.signal,
         "fcf_conversion_rate": r.fcf_conversion_rate, "fcf_conversion_signal": r.fcf_conversion_signal,
         "sloan_accruals_ratio": r.sloan_accruals_ratio, "sloan_signal": r.sloan_signal,
         "sbc_pct_fcf": r.sbc_pct_fcf, "sbc_signal": r.sbc_signal,
