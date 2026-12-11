@@ -11,6 +11,7 @@ import pandas as pd
 import numpy as np
 
 import cache as _cache
+from dcf_model import RF_DEFAULT, blended_wacc
 
 logger = logging.getLogger(__name__)
 
@@ -382,64 +383,19 @@ class StockDataFetcher:
         return None
 
     def _compute_wacc(self):
-        """WACC = (E/V)*Re + (D/V)*Rd*(1-Tc).
-        Re from CAPM: Rf + beta*(Rm - Rf). Uses 10Y yield proxy or 4.5% default."""
+        """Blended WACC via the shared formula in dcf_model.blended_wacc, so the
+        fundamentals panel and the DCF agree. Risk-free from ^TNX, else 4.5%."""
         try:
-            i = self.info
-            beta = i.get("beta", 1.0)
-            if beta is None:
-                beta = 1.0
-
-            # Cap beta used in WACC at 1.75 via 50/50 blend when beta is extreme.
-            # Raw trailing betas on volatile growth stocks (e.g. 2.4) overstate the
-            # required return and produce WACC values that make every semiconductor
-            # look like a value destroyer — a well-known practitioner adjustment.
-            if beta > 1.75:
-                beta = (beta + 1.75) / 2
-
-            market_cap = i.get("marketCap", 0) or 0
-            total_debt = i.get("totalDebt", 0) or 0
-            if market_cap == 0:
-                return None
-
-            total_value = market_cap + total_debt
-
-            # Risk-free rate proxy
-            risk_free = 0.045
+            risk_free = RF_DEFAULT
             try:
-                tnx = yf.Ticker("^TNX")
-                tnx_hist = tnx.history(period="5d")
+                tnx_hist = yf.Ticker("^TNX").history(period="5d")
                 if tnx_hist is not None and len(tnx_hist) > 0:
                     risk_free = tnx_hist["Close"].iloc[-1] / 100
             except Exception:
                 pass
-
-            equity_risk_premium = 0.055
-            cost_of_equity = risk_free + beta * equity_risk_premium
-
-            # Cost of debt approximation
             inc = _retry(lambda: self.stock.income_stmt)
-            interest_expense = None
-            if inc is not None and len(inc) > 0 and "Interest Expense" in inc.index:
-                ie = inc.loc["Interest Expense"].iloc[0]
-                if ie and not (isinstance(ie, float) and math.isnan(ie)):
-                    interest_expense = abs(float(ie))
-
-            if interest_expense and total_debt > 0:
-                cost_of_debt = interest_expense / total_debt
-            else:
-                cost_of_debt = risk_free + 0.015
-
-            tax_rate = 0.21
-            if inc is not None and len(inc) > 0 and "Tax Rate For Calcs" in inc.index:
-                tr = inc.loc["Tax Rate For Calcs"].iloc[0]
-                if tr and not (isinstance(tr, float) and math.isnan(tr)):
-                    tax_rate = float(tr)
-
-            e_weight = market_cap / total_value
-            d_weight = total_debt / total_value
-            wacc = e_weight * cost_of_equity + d_weight * cost_of_debt * (1 - tax_rate)
-            return wacc
+            res = blended_wacc(self.info, inc, risk_free=risk_free)
+            return res[0] if res else None
         except Exception:
             return None
 

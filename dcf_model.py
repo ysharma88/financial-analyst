@@ -20,10 +20,68 @@ rather than trusted (this is the SKHY $58,790 failure mode).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
 import pandas as pd
+
+
+# Discount-rate inputs. Shared with data_fetcher._compute_wacc so the DCF and the
+# fundamentals panel agree on WACC.
+RF_DEFAULT = 0.045     # risk-free fallback when ^TNX is unavailable
+ERP = 0.055            # equity risk premium
+BETA_DEFAULT = 1.1     # used only when beta is missing (callers disclose this)
+BETA_CAP = 1.75        # extreme trailing betas are blended 50/50 toward the cap
+
+
+def _stmt_first(df, label: str) -> Optional[float]:
+    """First (most recent) non-NaN value of a statement row, or None."""
+    try:
+        if df is None or label not in df.index:
+            return None
+        v = float(df.loc[label].iloc[0])
+        return None if math.isnan(v) else v
+    except Exception:
+        return None
+
+
+def blended_wacc(info: dict, income_stmt=None, risk_free: float = RF_DEFAULT):
+    """WACC = E/V * Re + D/V * Rd * (1 - t).
+
+    Re = rf + beta * ERP, with betas above BETA_CAP blended 50/50 toward the cap.
+    Rd = interest expense / total debt, else rf + 1.5%. t is the statement's
+    effective tax rate, else 21%.
+
+    Returns (wacc, beta_defaulted), or None when market cap is unavailable.
+    """
+    info = info or {}
+    raw_beta = info.get("beta")
+    beta_defaulted = not raw_beta
+    beta = float(raw_beta) if raw_beta else BETA_DEFAULT
+    if beta > BETA_CAP:
+        beta = (beta + BETA_CAP) / 2
+
+    market_cap = info.get("marketCap") or 0
+    total_debt = info.get("totalDebt") or 0
+    if market_cap <= 0:
+        return None
+    total_value = market_cap + total_debt
+
+    cost_equity = risk_free + beta * ERP
+
+    interest = _stmt_first(income_stmt, "Interest Expense")
+    if interest and total_debt > 0:
+        cost_debt = abs(interest) / total_debt
+    else:
+        cost_debt = risk_free + 0.015
+
+    tax_rate = _stmt_first(income_stmt, "Tax Rate For Calcs") or 0.21
+
+    e_weight = market_cap / total_value
+    d_weight = total_debt / total_value
+    wacc = e_weight * cost_equity + d_weight * cost_debt * (1 - tax_rate)
+    return wacc, beta_defaulted
 
 
 @dataclass
@@ -87,7 +145,7 @@ class DCFValuator:
         g1 = _bounded(info.get("earningsGrowth") or info.get("revenueGrowth") or 0.08, 0.02, 0.30)
         term = self.DEFAULT_TERMINAL
         g2 = (g1 + term) / 2
-        wacc, _beta_defaulted = self._wacc(info)
+        wacc, _beta_defaulted = self._wacc(info, income_stmt)
 
         net_debt = (info.get("totalDebt") or 0) - (info.get("totalCash") or 0)
 
@@ -111,7 +169,11 @@ class DCFValuator:
                 result.valuation_label = "N/A (unit error)"
                 return result
             result.upside_pct = round(up, 4)
-            result.margin_of_safety = round(up, 4)
+            # Margin of safety = cushion as a share of intrinsic value (1 - price/value).
+            # Upside is value/price - 1; the two are different measures, not aliases.
+            # Undefined when intrinsic value is non-positive.
+            if intrinsic > 0:
+                result.margin_of_safety = round(1 - price / intrinsic, 4)
             result.valuation_label = ("Undervalued" if up > 0.15 else
                                       "Overvalued" if up < -0.15 else "Fairly Valued")
 
@@ -150,17 +212,18 @@ class DCFValuator:
         return equity / shares
 
     @staticmethod
-    def _wacc(info: dict) -> tuple[float, bool]:
-        """Light CAPM-ish WACC: rf + beta*erp, floored/capped to sane band.
+    def _wacc(info: dict, income_stmt=None) -> tuple[float, bool]:
+        """Blended WACC (shared formula, see blended_wacc), clamped to a sane band.
+        Falls back to a CAPM cost of equity when market cap is unavailable.
         Returns (wacc, beta_defaulted) so the caller can disclose when beta was
         substituted rather than sourced — it silently changes the discount rate."""
-        raw_beta = info.get("beta")
-        beta_defaulted = not raw_beta
-        beta = raw_beta or 1.1
-        rf = 0.045       # ~risk-free (elevated-rates regime)
-        erp = 0.05       # equity risk premium
-        cost_equity = rf + beta * erp
-        return _bounded(cost_equity, 0.07, 0.16), beta_defaulted
+        res = blended_wacc(info, income_stmt)
+        if res is None:
+            raw_beta = (info or {}).get("beta")
+            beta = float(raw_beta) if raw_beta else BETA_DEFAULT
+            return _bounded(RF_DEFAULT + beta * ERP, 0.07, 0.16), not raw_beta
+        wacc, beta_defaulted = res
+        return _bounded(wacc, 0.07, 0.16), beta_defaulted
 
 
 def _bounded(x: float, lo: float, hi: float) -> float:
