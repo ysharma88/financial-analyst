@@ -13,11 +13,17 @@ mostly mark founder control and dual-class shares (GOOGL, META, NKE, IBKR,
 TSLA), not forensic risk; the overall decile blends them. Audit and
 compensation deciles, EPS misses, insider selling and leverage still score.
 reports/tier1-before-after-20261024.md §"What this exposes".
+
+Ported from the July analytics module (decided 2026-12-11):
+  * VIE structure for US-listed Chinese ADRs: scored +12.
+  * Executive pay as a share of net income: +8 above 11%, +12 above 20%.
+  * Insider ownership: context only, like the ISS board and shareholder-rights deciles.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 # (yfinance camelCase key, StockDataFetcher snake_case key, label)
 _SCORED_ISS = (("auditRisk", "audit_risk", "audit"),
@@ -25,6 +31,34 @@ _SCORED_ISS = (("auditRisk", "audit_risk", "audit"),
 _CONTEXT_ISS = (("boardRisk", "board_risk", "board"),
                 ("shareHolderRightsRisk", "shareholder_rights_risk", "shareholder-rights"),
                 ("overallRisk", "overall_risk", "overall"))
+
+# US-listed Chinese ADRs whose shareholders hold a VIE contract, not the operating
+# company (July's list, with two fixes: LULU is Lululemon, a US company, and XPeng is
+# a company name; its ticker is XPEV).
+_CHINESE_ADR_TICKERS = frozenset({
+    "BABA", "JD", "PDD", "BIDU", "NTES", "TME", "VIPS", "IQ", "BILI",
+    "TCOM", "EDU", "TAL", "XPEV", "LI", "NIO", "ZH", "DIDI",
+})
+_CHINESE_ADR_EXCHANGES = frozenset({"HKG", "HKSE", "SHH", "SHZ"})
+_CHINESE_ADR_COUNTRIES = frozenset({"china", "hong kong"})
+
+_PAY_THRESHOLD = 0.11      # executive pay as a share of net income
+_PAY_SEVERE = 0.20
+
+
+def _is_chinese_adr(info: dict) -> bool:
+    ticker = str(info.get("symbol") or "").upper()
+    country = str(info.get("country") or "").lower()
+    exchange = str(info.get("exchange") or "").upper()
+    return (ticker in _CHINESE_ADR_TICKERS or country in _CHINESE_ADR_COUNTRIES
+            or exchange in _CHINESE_ADR_EXCHANGES)
+
+
+def _pct_fraction(val):
+    """yfinance ratios are fractions; anything above 1 is already a percentage."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return round(val * 100, 2) if val <= 1.0 else round(float(val), 2)
+    return None
 
 
 def _last_quarters(earnings_history, n):
@@ -63,6 +97,8 @@ class GovernanceResult:
     red_flags: list = field(default_factory=list)
     positives: list = field(default_factory=list)
     context: list = field(default_factory=list)  # unscored ISS deciles (option b)
+    insider_ownership_pct: Optional[float] = None
+    mgmt_pay_pct: Optional[float] = None         # executive pay as % of net income
 
 
 class GovernanceAnalyzer:
@@ -131,8 +167,42 @@ class GovernanceAnalyzer:
             flags.append(f"very high leverage (D/E {de:.0f})")
             score += 8
 
+        # executive pay vs net income (scored; on top of the ISS compensation decile)
+        mgmt_pay_pct = None
+        net_income = info.get("netIncomeToCommon")
+        if isinstance(net_income, (int, float)) and net_income > 0:
+            total_pay = 0.0
+            for off in (company_officers or []):
+                if isinstance(off, dict):
+                    try:
+                        total_pay += float(off.get("totalPay") or 0)
+                    except (TypeError, ValueError):
+                        pass
+            if total_pay > 0:
+                pay_ratio = total_pay / net_income
+                mgmt_pay_pct = round(pay_ratio * 100, 2)
+                if pay_ratio > _PAY_SEVERE:
+                    flags.append(f"executive pay {pay_ratio:.0%} of net income (above 20%)")
+                    score += 12
+                elif pay_ratio > _PAY_THRESHOLD:
+                    flags.append(f"executive pay {pay_ratio:.0%} of net income (above 11%)")
+                    score += 8
+
+        # VIE structure (scored): US holders own a Cayman shell, not the operating entity.
+        # The CCP can unwind the contract, and HFCAA can force a delisting.
+        if _is_chinese_adr(info):
+            flags.append("VIE structure: US holders own a Cayman shell, not the Chinese operating "
+                         "company; the CCP can unwind it, and HFCAA can force a delisting")
+            score += 12
+
+        # insider ownership (context only: founder control, not a scored defect)
+        insider_pct = _pct_fraction(info.get("heldPercentInsiders"))
+        if insider_pct is not None:
+            context.append(f"insider ownership {insider_pct:.1f}% (structural; pledge risk not scored)")
+
         score = min(100, score)
         level = ("Severe" if score >= 40 else "Elevated" if score >= 20 else
                  "Moderate" if score >= 10 else "Low")
         return GovernanceResult(risk_score=score, overall_risk_level=level,
-                                red_flags=flags, positives=positives, context=context)
+                                red_flags=flags, positives=positives, context=context,
+                                insider_ownership_pct=insider_pct, mgmt_pay_pct=mgmt_pay_pct)
