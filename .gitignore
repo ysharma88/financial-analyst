@@ -37,3 +37,7 @@ env/
 * (5).py
 * (6).py
 *.icloud
+
+# ---- Personal account data (never publish; repo is public) ----
+portfolio/
+reports/
